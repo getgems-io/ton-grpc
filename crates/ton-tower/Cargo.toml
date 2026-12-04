@@ -11,7 +11,7 @@ tower = { version = "0.5.3", features = ["full"] }
 anyhow = { version = "1.0.103", features = ["backtrace"] }
 futures = "0.3.32"
 thiserror = "2.0.18"
-metrics = "0.24.6"
+metrics = "0.25.0"
 tokio = "1.52.3"
 tokio-retry = "0.3.2"
 tokio-util = { version = "0.7", features = ["rt"] }
