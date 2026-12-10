@@ -1,3 +1,10 @@
 $schema: '../../.moon/cache/schemas/project.json'
 
 layer: 'library'
+
+tasks:
+  bench:
+    command: 'cargo bench --bench shared_service'
+    options:
+      cache: false
+      runInCI: false

@@ -53,6 +53,8 @@ where
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         loop {
             match &mut self.state {
+                // The next call consumes the saved error, even if readiness is polled again.
+                State::Idle if self.error.is_some() => break,
                 State::Idle => {
                     trace!("poll_ready; idle");
                     match self.mk_service.poll_ready(cx) {
@@ -193,10 +195,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::{FutureExt, channel::oneshot};
     use mockall::Sequence;
     use mockall::mock;
     use std::future::{Ready, ready};
-    use tower::ServiceExt;
+    use tower::{ServiceExt, service_fn};
 
     #[tokio::test]
     #[tracing_test::traced_test]
@@ -217,6 +220,28 @@ mod tests {
         let result = (&mut reconnect).oneshot(Request).await;
 
         assert_eq!(result.err().unwrap().to_string(), "failed to create svc");
+    }
+
+    #[tokio::test]
+    async fn repeated_readiness_delivers_the_failure_before_retrying() {
+        let (disconnected, first_attempt) = oneshot::channel();
+        let (connected, retry) = oneshot::channel();
+        drop(disconnected);
+        let mut attempts = [first_attempt, retry].into_iter();
+        let factory = service_fn(move |()| attempts.next().unwrap());
+        let mut reconnect = Reconnect::new(factory, ());
+
+        let ready_service = reconnect.ready().await.unwrap();
+        let failed = ready_service.oneshot(1).now_or_never();
+        let service = service_fn(|n| ready(Ok::<_, oneshot::Canceled>(n)));
+        connected.send(service).unwrap();
+        let recovered = reconnect.oneshot(2).await;
+
+        let error = failed
+            .expect("failure must be available before reconnect")
+            .unwrap_err();
+        assert!(error.is::<oneshot::Canceled>());
+        assert_eq!(recovered.unwrap(), 2);
     }
 
     #[tokio::test]
