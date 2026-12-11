@@ -19,7 +19,7 @@ tokio = { version = "1.50", features = ["sync", "rt", "time", "macros"] }
 tokio-retry = "0.3"
 dashmap = "6.1"
 bitvec = "1.0"
-metrics = "0.24.6"
+metrics = "0.25.1"
 thiserror = "2.0"
 tokio-stream = { version = "0.1", features = ["sync"] }
 url = { version = "2.5", features = ["serde"] }
