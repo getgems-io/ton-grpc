@@ -17,7 +17,7 @@ tracing = "0.1.44"
 cc = "1.2.67"
 cmake = "0.1.58"
 pkg-config = "0.3.32"
-walkdir = "2.5"
+walkdir = "3.0"
 
 [dev-dependencies]
 static_assertions = "1.1.0"
