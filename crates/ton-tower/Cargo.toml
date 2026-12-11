@@ -6,19 +6,19 @@ rust-version.workspace = true
 
 [dependencies]
 ton-address = { path = "../ton-address" }
-pin-project = "1.1.13"
+pin-project = "1.2.0"
 tower = { version = "0.5.3", features = ["full"] }
-anyhow = { version = "1.0.103", features = ["backtrace"] }
-futures = "0.3.32"
-thiserror = "2.0.18"
-metrics = "0.24.6"
-tokio = { version = "1.52.3", features = ["sync"] }
+anyhow = { version = "1.0.105", features = ["backtrace"] }
+futures = "0.3.34"
+thiserror = "2.0.21"
+metrics = "0.25.1"
+tokio = { version = "1.54.1", features = ["sync"] }
 tokio-retry = "0.3.2"
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
 mockall = "0.15.0"
 tracing-test = "0.2.6"
 

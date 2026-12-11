@@ -3,7 +3,9 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-rust-version = "1.97"
+rust-version = "1.100"
 
 [workspace.dependencies]
+# Match the BigUint type used by toner's TL-B codecs.
+num-bigint = "0.4.8"
 toner = { git = "https://github.com/akostylev0/toner.git", branch = "hasher" }
