@@ -1,5 +1,8 @@
 $schema: './cache/schemas/toolchains.json'
 
+proto:
+  version: '0.64.2'
+
 rust:
   bins:
     - sccache
