@@ -27,7 +27,7 @@ runs:
         sudo install -m 0644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
         echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/${{ steps.llvm_setup.outputs.UBUNTU_VERSION }}/ llvm-toolchain-${{ steps.llvm_setup.outputs.UBUNTU_VERSION }}-${{ steps.llvm_setup.outputs.LLVM_MAJOR_VERSION }} main" | sudo tee /etc/apt/sources.list.d/llvm.list
         sudo apt-get update
-        sudo apt-get install --yes libssl-dev zlib1g-dev libzstd-dev
+        sudo apt-get install --yes ninja-build libssl-dev zlib1g-dev libzstd-dev
         if [[ $(pkg-config --static --libs libcrypto) == *-l:libjitterentropy.a* ]]; then
           sudo apt-get install --yes libjitterentropy3-dev
         fi

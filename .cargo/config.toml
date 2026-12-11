@@ -1,3 +1,7 @@
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+[env]
+# Keep the nested libsodium Make build independent of the outer CMake jobserver.
+CMAKE_GENERATOR_x86_64_unknown_linux_gnu = "Ninja"
