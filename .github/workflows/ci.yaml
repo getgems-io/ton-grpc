@@ -35,7 +35,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ 'ubuntu-latest', 'macos-15' ]
+                os: [ 'ubuntu-26.04', 'macos-15' ]
         name: moon ci
         runs-on: ${{ matrix.os }}
         steps:

@@ -1,4 +1,4 @@
-moon = "2.1.1"
+moon = "2.6.9"
 protoc = "34.1.0"
 
 [plugins.tools]
