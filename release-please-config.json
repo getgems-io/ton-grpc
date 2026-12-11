@@ -53,7 +53,8 @@
             "release-type": "rust"
         },
         "crates/ton-tower": {
-            "release-type": "rust"
+            "release-type": "rust",
+            "bump-minor-pre-major": true
         }
     }
 }
