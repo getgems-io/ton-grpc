@@ -128,6 +128,8 @@ fn main() {
         .define("TON_ARCH", target_arch)
         .cxxflag("-std=c++14")
         .cxxflag("-stdlib=libc++")
+        // TON's coro_awaitables.h uses std::terminate without including <exception>.
+        .cxxflag("-include exception")
         .always_configure(true)
         .very_verbose(false);
 
