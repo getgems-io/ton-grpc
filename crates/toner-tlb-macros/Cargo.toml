@@ -8,11 +8,11 @@ rust-version.workspace = true
 proc-macro = true
 
 [dependencies]
-syn = { version = "2.0.118", features = ["full", "extra-traits"] }
-quote = "1.0.46"
-proc-macro2 = "1.0.106"
-darling = "0.23.0"
+syn = { version = "3.0.10", features = ["full", "extra-traits"] }
+quote = "1.0.47"
+proc-macro2 = "1.0.107"
+darling = "0.24.1"
 
 [dev-dependencies]
 toner = { workspace = true }
-trybuild = "1.0.118"
+trybuild = "1.0.127"

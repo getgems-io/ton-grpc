@@ -5,7 +5,7 @@ edition = "2024"
 rust-version.workspace = true
 
 [dependencies]
-thiserror = "2.0.17"
+thiserror = "2.0.21"
 tonlibjson-sys = { path = "../tonlibjson-sys" }
 tracing = "0.1.44"
 

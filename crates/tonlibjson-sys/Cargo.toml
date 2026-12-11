@@ -10,14 +10,14 @@ description = "Rust binding for tonlibjson from https://github.com/ton-blockchai
 repository = "https://github.com/getgems-io/ton-grpc"
 
 [dependencies]
-anyhow = { version = "1.0.103", features = ["backtrace"] }
+anyhow = { version = "1.0.105", features = ["backtrace"] }
 tracing = "0.1.44"
 
 [build-dependencies]
-cc = "1.2.67"
+cc = "1.14.0"
 cmake = "0.1.58"
-pkg-config = "0.3.32"
-walkdir = "2.5"
+pkg-config = "0.3.34"
+walkdir = "3.1.0"
 
 [dev-dependencies]
 static_assertions = "1.1.0"

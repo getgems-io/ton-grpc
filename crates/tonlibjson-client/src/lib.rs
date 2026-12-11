@@ -49,7 +49,7 @@ mod integration {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn call_should_fail_when_server_is_down_after_connection() -> anyhow::Result<()> {
-        let (server, mut adapter) = setup().await?;
+        let (server, mut adapter) = setup_connected().await?;
         server.liteserver_stop().await?;
 
         let response = timeout(
@@ -70,9 +70,8 @@ mod integration {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn disconnect_should_invalidate_all_clones() -> anyhow::Result<()> {
-        let (server, mut adapter) = setup().await?;
+        let (server, mut adapter) = setup_connected().await?;
         let mut clone = adapter.clone();
-        <TonlibjsonAdapter as ServiceExt<GetMasterchainInfo>>::ready(&mut adapter).await?;
         <TonlibjsonAdapter as ServiceExt<GetMasterchainInfo>>::ready(&mut clone).await?;
         server.liteserver_stop().await?;
 
@@ -94,7 +93,7 @@ mod integration {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn request_should_fail_with_timeout_when_server_hangs() -> anyhow::Result<()> {
-        let (server, mut adapter) = setup().await?;
+        let (server, mut adapter) = setup_connected().await?;
 
         server.liteserver_pause().await?;
         let request = timeout(
@@ -113,11 +112,12 @@ mod integration {
         Ok(())
     }
 
-    async fn setup() -> anyhow::Result<(LocalLiteServer, TonlibjsonAdapter)> {
+    async fn setup_connected() -> anyhow::Result<(LocalLiteServer, TonlibjsonAdapter)> {
         let server = LocalLiteServer::new().await?;
-        let adapter = MakeTonlibjsonAdapter
+        let mut adapter = MakeTonlibjsonAdapter
             .oneshot(server.config().clone())
             .await?;
+        ServiceExt::<GetMasterchainInfo>::ready(&mut adapter).await?;
         Ok((server, adapter))
     }
 }
