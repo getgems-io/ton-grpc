@@ -22,7 +22,7 @@ jobs:
     runs-on:
       group: "CPUBound"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: ./.github/actions/prepare
@@ -52,7 +52,7 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.suffix }}
           tags: |
@@ -62,7 +62,7 @@ jobs:
             type=match,pattern=ton-grpc-v(.*),group=1
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           file: crates/ton-grpc/Dockerfile
           context: .
