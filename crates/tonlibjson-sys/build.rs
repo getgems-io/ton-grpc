@@ -52,6 +52,15 @@ fn main() {
     }
 
     let mut cfg = Config::new(out_dir.join(ton_dir));
+    let generator_env = format!(
+        "CMAKE_GENERATOR_{}",
+        env::var("TARGET").unwrap().replace('-', "_")
+    );
+    println!("cargo:rerun-if-env-changed={generator_env}");
+    if env::var(generator_env).as_deref() == Ok("Ninja") {
+        // Existing workspaces can still have a Unix Makefiles cache in OUT_DIR/build.
+        cfg.out_dir(out_dir.join("ninja"));
+    }
     let openssl_paths = if !cfg!(feature = "bundled") {
         let (lib_dir, include_dir) = if let Ok(root) = env::var("OPENSSL_ROOT_DIR") {
             (
