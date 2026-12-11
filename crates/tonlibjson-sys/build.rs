@@ -51,6 +51,7 @@ fn main() {
         println!("cargo:rustc-link-lib=static=c++");
     }
 
+    let mut cfg = Config::new(out_dir.join(ton_dir));
     let openssl_paths = if !cfg!(feature = "bundled") {
         let (lib_dir, include_dir) = if let Ok(root) = env::var("OPENSSL_ROOT_DIR") {
             (
@@ -58,7 +59,11 @@ fn main() {
                 PathBuf::from(format!("{root}/include")),
             )
         } else {
-            let openssl = pkg_config::probe_library("openssl").unwrap();
+            let openssl = if target_os == "linux" {
+                probe_static_openssl(&mut cfg)
+            } else {
+                pkg_config::probe_library("openssl").unwrap()
+            };
             (
                 openssl.link_paths.first().unwrap().to_path_buf(),
                 openssl.include_paths.first().unwrap().to_path_buf(),
@@ -88,7 +93,6 @@ fn main() {
         None
     };
 
-    let mut cfg = Config::new(out_dir.join(ton_dir));
     cfg.define("TON_ONLY_TONLIB", "ON")
         .define("TDUTILS_USE_LIBBACKTRACE", "OFF")
         .define("CMAKE_C_COMPILER", "clang")
@@ -304,6 +308,34 @@ fn main() {
         shim.flag_if_supported("-stdlib=libc++");
     }
     shim.compile("td_shim");
+}
+
+fn probe_static_openssl(cfg: &mut Config) -> pkg_config::Library {
+    let openssl = pkg_config::Config::new()
+        .statik(true)
+        .cargo_metadata(false)
+        .probe("openssl")
+        .expect("static OpenSSL pkg-config metadata");
+    let mut flags = Vec::new();
+    for path in &openssl.link_paths {
+        println!("cargo:rustc-link-search=native={}", path.display());
+        flags.push(format!("-L\"{}\"", path.display()));
+    }
+    // TON passes libssl.a and libcrypto.a directly to the linker. Append their
+    // private dependencies after those archives when linking native executables.
+    for lib in &openssl.libs {
+        if lib == "ssl" || lib == "crypto" {
+            continue;
+        }
+        flags.push(format!("-l{lib}"));
+        if let Some(archive) = lib.strip_prefix(':') {
+            println!("cargo:rustc-link-lib=static:+verbatim={archive}");
+        } else {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
+    cfg.define("CMAKE_CXX_STANDARD_LIBRARIES", flags.join(" "));
+    openssl
 }
 
 fn copy_dir_recursively(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
