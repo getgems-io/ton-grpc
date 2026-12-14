@@ -12,7 +12,7 @@ anyhow = { version = "1.0.105", features = ["backtrace"] }
 futures = "0.3.34"
 thiserror = "2.0.21"
 metrics = "0.25.1"
-tokio = "1.54.1"
+tokio = { version = "1.54.1", features = ["sync"] }
 tokio-retry = "0.3.2"
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
