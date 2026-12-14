@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_router_clones_wake_when_one_node_reconnects() {
+    async fn both_pool_clones_wake_when_one_node_reconnects() {
         let (connect, connecting) = tokio::sync::oneshot::channel();
         let mut connecting = Some(connecting);
         let factory = service_fn(move |()| connecting.take().unwrap());
