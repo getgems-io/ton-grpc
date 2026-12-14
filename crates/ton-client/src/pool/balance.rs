@@ -12,26 +12,23 @@ use tower::discover::Discover;
 use tower::load::Load;
 use tower::{MakeService, Service, ServiceExt};
 
-pub struct Balance<S, D>
-where
-    D: Discover<Service = S>,
-    D::Key: Hash,
-{
-    router: Router<S, D>,
+#[derive(Clone)]
+pub struct Balance<S> {
+    router: Router<S>,
 }
 
-impl<S, D> Balance<S, D>
-where
-    D: Discover<Service = S, Error: Into<tower::BoxError>> + Unpin,
-    D::Key: Hash,
-{
-    pub fn new(discover: D) -> Self {
+impl<S: Clone + Send + Sync + 'static> Balance<S> {
+    pub fn new<D>(discover: D) -> Self
+    where
+        D: Discover<Service = S, Error: Into<tower::BoxError>, Key: Hash + Send> + Send + 'static,
+    {
         let router = Router::new(discover);
 
         Balance { router }
     }
 }
-impl<S, F, D> Service<F> for Balance<S, D>
+
+impl<S, F> Service<F> for Balance<S>
 where
     F: ToRoute + IntoRequest<Request: Send> + Send + 'static,
     S: Clone
@@ -39,9 +36,8 @@ where
         + Load
         + Routed
         + Send
+        + Sync
         + 'static,
-    D: Discover<Service = S, Error: Into<tower::BoxError> + Debug> + Unpin,
-    D::Key: Eq + Hash + Clone,
     S::Metric: Debug,
 {
     type Response = S::Response;

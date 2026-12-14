@@ -1,48 +1,68 @@
-use futures::{FutureExt, Stream};
-use std::collections::HashSet;
+use async_stream::try_stream;
+use futures::stream::BoxStream;
+use futures::{Stream, StreamExt};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
-use tokio::sync::mpsc;
-use tokio_stream::StreamExt;
+use std::future::poll_fn;
+use std::hash::Hash;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::sync::watch;
+use tokio_stream::wrappers::WatchStream;
 use ton_config::{LiteServer, LiteServerId, TonConfig};
 use ton_tower::actor::{AbortOnDropHandle, Actor};
-use tower::discover::Change;
+use tower::BoxError;
+use tower::discover::{Change, Discover};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LiteServerDiscoverError {
     #[error("failed to load initial config: {0}")]
     InitialConfig(#[source] anyhow::Error),
-    #[error("discover channel closed: {0}")]
-    ChannelClosed(#[from] mpsc::error::SendError<Change<LiteServerId, TonConfig>>),
-    #[error("discover actor join failed: {0}")]
-    ActorJoin(#[from] tokio::task::JoinError),
 }
 
 pub struct LiteServerDiscoverHandle {
-    receiver: mpsc::Receiver<Change<LiteServerId, TonConfig>>,
-    join_handle: AbortOnDropHandle<Result<(), LiteServerDiscoverError>>,
-    finished: bool,
+    changes: BoxStream<'static, Result<Change<LiteServerId, TonConfig>, LiteServerDiscoverError>>,
 }
 
 impl LiteServerDiscoverHandle {
     pub fn new<S, E>(stream: S) -> Self
     where
         E: Into<anyhow::Error> + Debug + Send + 'static,
-        S: Stream<Item = Result<TonConfig, E>> + Unpin + Send + 'static,
+        S: Stream<Item = Result<TonConfig, E>> + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel(100);
-        let join_handle = LiteServerDiscoverActor {
-            state: None,
-            stream,
-            tx,
-        }
-        .spawn_cancellable();
+        let changes = try_stream! {
+            let mut state: Option<HashSet<LiteServer>> = None;
+            for await item in stream {
+                let config = match item {
+                    Ok(config) => config,
+                    Err(e) if state.is_none() => {
+                        Err(LiteServerDiscoverError::InitialConfig(e.into()))?
+                    }
+                    Err(e) => {
+                        tracing::error!("discover new config error: {:?}", e);
+                        continue;
+                    }
+                };
+
+                let current: HashSet<_> = config.liteservers.iter().cloned().collect();
+                let previous = state.take().unwrap_or_default();
+                tracing::info!("discovered {} liteservers", current.len());
+
+                for server in previous.difference(&current) {
+                    tracing::info!("remove {:?}", server.id());
+                    yield Change::Remove(server.id.clone());
+                }
+                for server in current.difference(&previous) {
+                    tracing::info!("insert {:?}", server.id());
+                    yield Change::Insert(server.id.clone(), config.with_liteserver(server.clone()));
+                }
+                state = Some(current);
+            }
+        };
 
         Self {
-            receiver: rx,
-            join_handle,
-            finished: false,
+            changes: changes.boxed(),
         }
     }
 }
@@ -51,78 +71,88 @@ impl Stream for LiteServerDiscoverHandle {
     type Item = Result<Change<LiteServerId, TonConfig>, LiteServerDiscoverError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.finished {
-            return Poll::Ready(None);
-        }
-
-        if let Some(change) = ready!(self.receiver.poll_recv(cx)) {
-            return Poll::Ready(Some(Ok(change)));
-        }
-
-        let result = ready!(self.join_handle.poll_unpin(cx));
-        self.finished = true;
-        match result {
-            Ok(Ok(())) => Poll::Ready(None),
-            Ok(Err(config_error)) => Poll::Ready(Some(Err(config_error))),
-            Err(join_error) => {
-                Poll::Ready(Some(Err(LiteServerDiscoverError::ActorJoin(join_error))))
-            }
-        }
+        self.changes.as_mut().poll_next(cx)
     }
 }
 
-struct LiteServerDiscoverActor<S> {
-    state: Option<HashSet<LiteServer>>,
-    stream: S,
-    tx: mpsc::Sender<Change<LiteServerId, TonConfig>>,
+pub(crate) type Snapshot<S> = Result<Arc<[S]>, Arc<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Clone)]
+pub(crate) struct DiscoveredNodes<S> {
+    rx: watch::Receiver<Snapshot<S>>,
+    _handle: Arc<AbortOnDropHandle<()>>,
 }
 
-impl<S, E> Actor for LiteServerDiscoverActor<S>
-where
-    E: Into<anyhow::Error> + Debug + Send,
-    S: Stream<Item = Result<TonConfig, E>> + Unpin + Send + 'static,
-{
-    type Output = Result<(), LiteServerDiscoverError>;
+impl<S: Clone + Send + Sync + 'static> DiscoveredNodes<S> {
+    pub(crate) fn new<D>(discover: D) -> Self
+    where
+        D: Discover<Service = S, Error: Into<BoxError>, Key: Hash + Send> + Send + 'static,
+    {
+        let (tx, rx) = watch::channel(Ok(Arc::from([])));
+        let handle = LiteServerDiscoverActor { discover, tx }.spawn_cancellable();
 
-    async fn run(mut self) -> <Self as Actor>::Output {
-        while let Some(item) = self.stream.next().await {
-            let config = match item {
-                Ok(config) => config,
-                Err(e) if self.state.is_none() => {
-                    return Err(LiteServerDiscoverError::InitialConfig(e.into()));
-                }
-                Err(e) => {
-                    tracing::error!("discover new config error: {:?}", e);
-                    continue;
+        Self {
+            rx,
+            _handle: Arc::new(handle),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot<S> {
+        self.rx.borrow().clone()
+    }
+
+    pub(crate) fn snapshot_and_update(&mut self) -> (Snapshot<S>, bool) {
+        let snapshot = self.rx.borrow_and_update();
+        (snapshot.clone(), snapshot.has_changed())
+    }
+
+    pub(crate) fn changes(&self) -> WatchStream<Snapshot<S>> {
+        WatchStream::from_changes(self.rx.clone())
+    }
+}
+
+struct LiteServerDiscoverActor<D: Discover> {
+    discover: D,
+    tx: watch::Sender<Snapshot<D::Service>>,
+}
+
+impl<D> Actor for LiteServerDiscoverActor<D>
+where
+    D: Discover<Error: Into<BoxError>, Key: Hash + Send> + Send + 'static,
+    D::Service: Clone + Send + Sync + 'static,
+{
+    type Output = ();
+
+    async fn run(self) {
+        let mut discover = pin!(self.discover);
+        let mut nodes = HashMap::new();
+
+        poll_fn(|cx| {
+            // Apply all immediately available changes before publishing a replacement pool.
+            let mut changed = false;
+            let status = loop {
+                match discover.as_mut().poll_discover(cx) {
+                    Poll::Ready(Some(Ok(Change::Insert(key, service)))) => {
+                        nodes.insert(key, service);
+                        changed = true;
+                    }
+                    Poll::Ready(Some(Ok(Change::Remove(key)))) => {
+                        changed |= nodes.remove(&key).is_some();
+                    }
+                    Poll::Ready(Some(Err(error))) => {
+                        let _ = self.tx.send(Err(Arc::from(error.into())));
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(None) => break Poll::Ready(()),
+                    Poll::Pending => break Poll::Pending,
                 }
             };
-
-            tracing::info!("tick service discovery");
-
-            let liteserver_new: HashSet<LiteServer> = config.liteservers.iter().cloned().collect();
-            let state = self.state.take().unwrap_or_default();
-
-            tracing::info!("discovered {} liteservers", liteserver_new.len());
-            for ls in state.difference(&liteserver_new) {
-                tracing::info!("remove {:?}", ls.id());
-                self.tx.send(Change::Remove(ls.id.clone())).await?;
+            if changed {
+                let _ = self.tx.send(Ok(nodes.values().cloned().collect()));
             }
-
-            for ls in liteserver_new.difference(&state) {
-                tracing::info!("insert {:?}", ls.id());
-
-                self.tx
-                    .send(Change::Insert(
-                        ls.id.clone(),
-                        config.with_liteserver(ls.clone()),
-                    ))
-                    .await?;
-            }
-
-            self.state = Some(liteserver_new);
-        }
-
-        Ok(())
+            status
+        })
+        .await
     }
 }
 
@@ -130,11 +160,95 @@ where
 mod tests {
     use super::*;
     use anyhow::anyhow;
-    use futures::StreamExt;
-    use futures::stream;
+    use futures::{TryStreamExt, stream};
     use std::convert::Infallible;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::str::FromStr;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_stream::wrappers::ReceiverStream;
+
+    #[tokio::test]
+    async fn removing_the_last_server_publishes_an_empty_pool() {
+        let (tx, rx) = mpsc::channel(1);
+        let configs = ReceiverStream::new(rx).map(Ok::<_, Infallible>);
+        let nodes = DiscoveredNodes::new(LiteServerDiscoverHandle::new(configs));
+        let mut updates = nodes.changes();
+        tx.send(config_with(&["a"])).await.unwrap();
+        let initial = updates.next().await.unwrap().unwrap();
+
+        tx.send(config_with(&[])).await.unwrap();
+        let current = updates.next().await.unwrap().unwrap();
+
+        assert_eq!(initial.len(), 1);
+        assert!(current.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replacing_all_nodes_does_not_publish_an_intermediate_empty_pool() {
+        let (replace, start) = oneshot::channel::<DiscoveredNodes<&str>>();
+        let (observe, during) = oneshot::channel();
+        let discover = async_stream::stream! {
+            yield Ok::<_, Infallible>(Change::Insert(1, "old"));
+            let nodes = start.await.unwrap();
+            yield Ok(Change::Remove(1));
+            observe.send(nodes.snapshot().unwrap()).unwrap();
+            yield Ok(Change::Insert(2, "new"));
+        };
+        let nodes = DiscoveredNodes::new(discover);
+        let mut updates = nodes.changes();
+        updates.next().await.unwrap().unwrap();
+
+        let _ = replace.send(nodes.clone());
+        let previous = during.await.unwrap();
+        let current = updates.next().await.unwrap().unwrap();
+
+        assert_eq!(&*previous, &["old"]);
+        assert_eq!(&*current, &["new"]);
+    }
+
+    #[tokio::test]
+    async fn adding_a_server_preserves_the_existing_node() {
+        let (tx, rx) = mpsc::channel(1);
+        let configs = ReceiverStream::new(rx).map(Ok::<_, Infallible>);
+        let discover = LiteServerDiscoverHandle::new(configs).map_ok(|change| match change {
+            Change::Insert(id, config) => Change::Insert(id, Arc::new(config)),
+            Change::Remove(id) => Change::Remove(id),
+        });
+        let nodes = DiscoveredNodes::new(discover);
+        let mut updates = nodes.changes();
+        tx.send(config_with(&["a"])).await.unwrap();
+        let first = updates.next().await.unwrap().unwrap();
+
+        tx.send(config_with(&["a", "b"])).await.unwrap();
+        let current = updates.next().await.unwrap().unwrap();
+
+        assert_eq!(current.len(), 2);
+        assert!(current.iter().any(|node| Arc::ptr_eq(node, &first[0])));
+    }
+
+    #[tokio::test]
+    async fn keeps_the_replacement_node_after_discovery_finishes() {
+        let discover = stream::iter([
+            Ok::<_, Infallible>(Change::Insert(1, "old")),
+            Ok(Change::Insert(1, "new")),
+        ]);
+        let nodes = DiscoveredNodes::new(discover);
+        let mut updates = nodes.changes();
+
+        while updates.next().await.is_some() {}
+        let snapshot = nodes.snapshot().unwrap();
+
+        assert_eq!(&*snapshot, &["new"]);
+    }
+
+    #[tokio::test]
+    async fn ready_config_yields_changes_on_the_first_poll() {
+        let mut discover = LiteServerDiscoverHandle::new(snapshots(vec![config_with(&["a"])]));
+
+        let change = futures::poll!(discover.next());
+
+        assert!(matches!(change, Poll::Ready(Some(Ok(Change::Insert(id, _)))) if id.key == "a"));
+    }
 
     #[tokio::test]
     async fn emits_insert_for_each_initial_liteserver() {
@@ -214,16 +328,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn errors_when_first_poll_errors() {
-        let discover = LiteServerDiscoverHandle::new(stream::iter(vec![
+    async fn initial_config_error_ends_discovery() {
+        let mut discover = LiteServerDiscoverHandle::new(stream::iter(vec![
             Err(anyhow!("initial load failed")),
             Ok(config_with(&["a"])),
         ]));
 
-        let results: Vec<_> = discover.collect().await;
+        let LiteServerDiscoverError::InitialConfig(source) =
+            discover.next().await.unwrap().unwrap_err();
+        let next = discover.next().await;
 
-        assert_eq!(results.len(), 1);
-        assert!(results[0].is_err());
+        assert_eq!(source.to_string(), "initial load failed");
+        assert!(next.is_none());
     }
 
     async fn collect(discover: LiteServerDiscoverHandle) -> Vec<Change<LiteServerId, TonConfig>> {
