@@ -12,16 +12,12 @@ anyhow = { version = "1.0.105", features = ["backtrace"] }
 futures = "0.3.34"
 thiserror = "2.0.21"
 metrics = "0.25.1"
-tokio = { version = "1.54.1", features = ["sync"] }
+tokio = "1.54.1"
 tokio-retry = "0.3.2"
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
 mockall = "0.15.0"
 tracing-test = "0.2.6"
-
-[[bench]]
-name = "shared_service"
-harness = false
