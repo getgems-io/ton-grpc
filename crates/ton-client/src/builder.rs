@@ -34,7 +34,7 @@ pub type ReconnectingClient<F> = Reconnect<RateLimit<F>, TonConfig>;
 
 pub type WrappedCursor<F> = RoutedClient<
     ConcurrencyMetric<
-        ConcurrencyLimit<SharedService<ErrorService<Timeout<PeakEwma<ReconnectingClient<F>>>>>>,
+        ConcurrencyLimit<ErrorService<SharedService<Timeout<PeakEwma<ReconnectingClient<F>>>>>>,
     >,
 >;
 
@@ -212,8 +212,8 @@ impl<F> TonClientBuilder<F> {
                         .layer_fn(|svc| RoutedClient::new(k.to_string(), svc))
                         .layer_fn(|svc| ConcurrencyMetric::new(svc, k.to_string()))
                         .layer(ConcurrencyLimitLayer::new(256))
-                        .layer(SharedLayer)
                         .layer(ErrorLayer)
+                        .layer(SharedLayer)
                         .layer(TimeoutLayer::new(Duration::from_secs(5)))
                         .service(v);
 
@@ -261,4 +261,33 @@ pub fn read_ton_config_from_url_stream(
     IntervalStream::new(interval)
         .map(move |_| url.clone())
         .then(load_ton_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TonClientBuilder;
+    use futures::FutureExt;
+    use std::path::PathBuf;
+    use std::pin::pin;
+    use ton_liteserver_client::MakeLiteServerAdapter;
+
+    #[tokio::test]
+    async fn initial_config_failure_closes_other_waiters() {
+        let mut first = TonClientBuilder::<MakeLiteServerAdapter>::from_config_path(PathBuf::new())
+            .build()
+            .unwrap();
+        let mut second = first.clone();
+        let mut waiting = pin!(second.wait_ready());
+        let initial = waiting.as_mut().now_or_never();
+
+        let error = first.wait_ready().await.unwrap_err();
+        let other = waiting.now_or_never();
+
+        assert!(initial.is_none());
+        assert!(error.to_string().contains("failed to load initial config"));
+        assert_eq!(
+            other.unwrap().unwrap_err().to_string(),
+            "shared service is closed"
+        );
+    }
 }

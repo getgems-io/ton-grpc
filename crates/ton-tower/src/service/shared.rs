@@ -19,13 +19,43 @@ impl<S> Layer<S> for SharedLayer {
     }
 }
 
-/// Shares a service across clones, including services that remember only the last readiness waker.
-/// Another clone can use available capacity between a readiness check and dispatch.
-/// Each call checks readiness for its request type again before dispatching.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SharedError<E> {
+    /// A previous readiness check failed on this service or one of its clones.
+    #[error("shared service is closed")]
+    Closed,
+    /// The inner service failed a readiness check, including the one at dispatch.
+    #[error("{0}")]
+    Readiness(E),
+    /// A single request failed after dispatch.
+    #[error("{0}")]
+    Service(E),
+}
+
+type SharedResult<T, E> = Result<T, SharedError<E>>;
+
+/// Each clone stays ready until its next call, regardless of request type.
+/// Dispatch rechecks capacity because another clone may have used it.
+/// A readiness error closes all clones. A response error only affects its request.
 #[derive(Debug)]
 pub struct SharedService<S> {
-    shared: Arc<Shared<S>>,
-    waiter: Option<Pin<Box<OwnedNotified>>>,
+    inner: Arc<Mutex<Inner<S>>>,
+    readiness: Readiness,
+}
+
+#[derive(Debug)]
+struct Inner<S> {
+    service: S,
+    closed: bool,
+    waiters: Arc<Notify>,
+    waker: Waker,
+}
+
+#[derive(Debug)]
+enum Readiness {
+    Idle,
+    Waiting(Pin<Box<OwnedNotified>>),
+    Ready,
 }
 
 impl<S> SharedService<S> {
@@ -33,12 +63,58 @@ impl<S> SharedService<S> {
         let waiters = Arc::new(Notify::new());
         let waker = Waker::from(Arc::new(NotifyWaiters(waiters.clone())));
         Self {
-            shared: Arc::new(Shared {
-                service: Mutex::new(service),
+            inner: Arc::new(Mutex::new(Inner {
+                service,
+                closed: false,
                 waiters,
                 waker,
-            }),
-            waiter: None,
+            })),
+            readiness: Readiness::Idle,
+        }
+    }
+
+    fn poll_ready_inner<Req>(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<SharedResult<MutexGuard<'_, Inner<S>>, S::Error>>
+    where
+        S: Service<Req>,
+    {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Poll::Ready(Err(SharedError::Closed));
+        }
+        if matches!(self.readiness, Readiness::Ready) {
+            return Poll::Ready(Ok(inner));
+        }
+
+        loop {
+            let Inner { service, waker, .. } = &mut *inner;
+            match service.poll_ready(&mut Context::from_waker(waker)) {
+                Poll::Ready(Ok(())) => {
+                    self.readiness = Readiness::Ready;
+                    return Poll::Ready(Ok(inner));
+                }
+                Poll::Ready(Err(error)) => {
+                    inner.closed = true;
+                    let waker = inner.waker.clone();
+                    drop(inner);
+                    waker.wake();
+                    return Poll::Ready(Err(SharedError::Readiness(error)));
+                }
+                Poll::Pending => {}
+            }
+
+            if let Readiness::Waiting(waiter) = &mut self.readiness {
+                drop(inner);
+                if waiter.as_mut().poll(cx).is_ready() {
+                    self.readiness = Readiness::Idle;
+                    cx.waker().wake_by_ref();
+                }
+                return Poll::Pending;
+            }
+            // Subscribe before rechecking so a wake during the first poll isn't lost.
+            self.readiness = Readiness::Waiting(Box::pin(inner.waiters.clone().notified_owned()));
         }
     }
 }
@@ -46,22 +122,23 @@ impl<S> SharedService<S> {
 impl<S> Clone for SharedService<S> {
     fn clone(&self) -> Self {
         Self {
-            shared: self.shared.clone(),
-            waiter: None,
+            inner: self.inner.clone(),
+            readiness: Readiness::Idle,
         }
     }
 }
 
 impl<S: Service<Req>, Req> Service<Req> for SharedService<S> {
     type Response = S::Response;
-    type Error = S::Error;
+    type Error = SharedError<S::Error>;
     type Future = ResponseFuture<S, Req>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.poll_ready_inner::<Req>(cx).map_ok(|_| ())
+        self.poll_ready_inner::<Req>(cx).map_ok(drop)
     }
 
     fn call(&mut self, request: Req) -> Self::Future {
+        self.readiness = Readiness::Idle;
         ResponseFuture {
             service: Some(self.clone()),
             request: Some(request),
@@ -74,7 +151,7 @@ impl<S: Load> Load for SharedService<S> {
     type Metric = S::Metric;
 
     fn load(&self) -> Self::Metric {
-        self.shared.service.lock().unwrap().load()
+        self.inner.lock().unwrap().service.load()
     }
 }
 
@@ -88,29 +165,19 @@ pub struct ResponseFuture<S: Service<Req>, Req> {
 }
 
 impl<S: Service<Req>, Req> Future for ResponseFuture<S, Req> {
-    type Output = Result<S::Response, S::Error>;
+    type Output = SharedResult<S::Response, S::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
         if let Some(service) = this.service {
             let ready = ready!(service.poll_ready_inner::<Req>(cx));
-            let request = this
-                .request
-                .take()
-                .expect("request is present until dispatch");
-            let response = ready.map(|mut inner| inner.call(request));
+            let request = this.request.take().expect("missing request");
+            let response = ready.map(|mut inner| inner.service.call(request));
             *this.service = None;
             this.response.set(response?.fuse());
         }
-        this.response.poll(cx)
+        this.response.poll(cx).map_err(SharedError::Service)
     }
-}
-
-#[derive(Debug)]
-struct Shared<S> {
-    service: Mutex<S>,
-    waiters: Arc<Notify>,
-    waker: Waker,
 }
 
 /// The inner service wakes this once for all clones waiting on readiness.
@@ -118,47 +185,13 @@ struct NotifyWaiters(Arc<Notify>);
 
 impl Wake for NotifyWaiters {
     fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
         self.0.notify_waiters();
-    }
-}
-
-impl<S> SharedService<S> {
-    fn poll_ready_inner<Req>(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<MutexGuard<'_, S>, S::Error>>
-    where
-        S: Service<Req>,
-    {
-        let mut service = self.shared.service.lock().unwrap();
-        let mut inner_cx = Context::from_waker(&self.shared.waker);
-
-        loop {
-            if let Poll::Ready(result) = service.poll_ready(&mut inner_cx) {
-                self.waiter = None;
-                return Poll::Ready(result.map(|()| service));
-            }
-            if let Some(waiter) = &mut self.waiter {
-                if waiter.as_mut().poll(cx).is_ready() {
-                    self.waiter = None;
-                    cx.waker().wake_by_ref();
-                }
-                return Poll::Pending;
-            }
-
-            // A wake could have raced with the first poll. Subscribe before checking again.
-            self.waiter = Some(Box::pin(self.shared.waiters.clone().notified_owned()));
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedLayer, SharedService};
+    use super::{SharedError, SharedLayer, SharedService};
     use crate::service::reconnect::Reconnect;
     use futures::FutureExt;
     use futures::channel::oneshot;
@@ -166,13 +199,63 @@ mod tests {
     use futures::task::LocalSpawnExt;
     use std::cell::Cell;
     use std::convert::Infallible;
-    use std::future::{Ready, poll_fn, ready};
+    use std::future::{Pending, Ready, pending, poll_fn, ready};
     use std::pin::pin;
-    use std::task::{Context, Poll};
+    use std::task::{Context, Poll, Waker};
     use tower::limit::ConcurrencyLimit;
     use tower::load::Load;
     use tower::util::future_service;
     use tower::{Layer, Service, ServiceExt, service_fn};
+
+    #[test]
+    fn one_waiter_gets_the_readiness_error_and_the_other_gets_closed() {
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let (send, receive) = oneshot::channel::<()>();
+        let connecting = Box::pin(async move {
+            receive.await?;
+            Ok::<_, oneshot::Canceled>(service_fn(|()| ready(Ok(()))))
+        });
+        let shared = SharedService::new(future_service(connecting));
+        let a = spawner
+            .spawn_local_with_handle(shared.clone().oneshot(()))
+            .unwrap();
+        let b = spawner.spawn_local_with_handle(shared.oneshot(())).unwrap();
+        pool.run_until_stalled();
+
+        drop(send);
+        pool.run_until_stalled();
+
+        let errors = [a, b].map(|task| task.now_or_never().unwrap().unwrap_err());
+        assert!(errors.contains(&SharedError::Readiness(oneshot::Canceled)));
+        assert!(errors.contains(&SharedError::Closed));
+    }
+
+    #[test]
+    fn readiness_stays_with_one_clone_across_request_types_until_call() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut shared = SharedService::new(ConcurrencyLimit::new(Counter(0), 1));
+        let amount = 1;
+        let first = Service::<()>::poll_ready(&mut shared, &mut cx);
+        let mut active = Box::pin(shared.clone().oneshot(()));
+        let busy = active.as_mut().now_or_never();
+
+        let repeated = Service::<&u32>::poll_ready(&mut shared, &mut cx);
+        let fresh = Service::<()>::poll_ready(&mut shared.clone(), &mut cx);
+        let mut response = pin!(shared.call(&amount));
+        let queued = response.as_mut().now_or_never();
+        let next = Service::<()>::poll_ready(&mut shared, &mut cx);
+        drop(active);
+        let completed = response.now_or_never();
+
+        assert!(matches!(first, Poll::Ready(Ok(()))));
+        assert!(busy.is_none());
+        assert!(matches!(repeated, Poll::Ready(Ok(()))));
+        assert!(fresh.is_pending());
+        assert!(queued.is_none());
+        assert!(next.is_pending());
+        assert!(matches!(completed, Some(Ok(1))));
+    }
 
     #[test]
     fn reconnect_resumes_background_and_foreground_requests() {
@@ -198,7 +281,9 @@ mod tests {
         connected.send(service).unwrap();
         pool.run_until_stalled();
 
-        assert!(failed.unwrap().is_err());
+        assert!(
+            matches!(failed, Some(Err(SharedError::Service(e))) if e.is::<oneshot::Canceled>())
+        );
         assert_eq!(
             foreground.now_or_never().map(Result::unwrap),
             Some("foreground")
@@ -316,20 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn readiness_depends_on_the_request_type() {
-        let mut shared = SharedService::new(Counter(0));
-        let amount = 1;
-
-        let pending = ServiceExt::<()>::ready(&mut shared)
-            .now_or_never()
-            .is_none();
-        let available = shared.oneshot(&amount).now_or_never();
-
-        assert!(pending);
-        assert_eq!(available, Some(Ok(1)));
-    }
-
-    #[test]
     fn one_pending_response_allows_another_request_to_finish() {
         let dispatched = Cell::new(0);
         let mut shared = SharedService::new(service_fn(|response: oneshot::Receiver<u8>| {
@@ -356,16 +427,16 @@ mod tests {
         let failing = service_fn(|()| ready(Err::<(), _>("call failed")));
         let connections = [Err("connect failed"), Ok(failing)];
 
-        let results = connections.map(|connection| {
+        let [connect, call] = connections.map(|connection| {
             SharedService::new(future_service(ready(connection)))
                 .call(())
                 .now_or_never()
+                .unwrap()
+                .unwrap_err()
         });
 
-        assert_eq!(
-            results,
-            [Some(Err("connect failed")), Some(Err("call failed"))]
-        );
+        assert_eq!(connect, SharedError::Readiness("connect failed"));
+        assert_eq!(call, SharedError::Service("call failed"));
     }
 
     struct Counter(u32);
@@ -396,14 +467,14 @@ mod tests {
     impl Service<()> for Counter {
         type Response = ();
         type Error = Infallible;
-        type Future = Ready<Result<(), Infallible>>;
+        type Future = Pending<Result<(), Infallible>>;
 
         fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-            Poll::Pending
+            Poll::Ready(Ok(()))
         }
 
         fn call(&mut self, (): ()) -> Self::Future {
-            unreachable!("this request type is never ready")
+            pending()
         }
     }
 }

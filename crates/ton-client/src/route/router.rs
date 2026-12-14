@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::{Ready, ready};
 use std::hash::Hash;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 use ton_tower::IntoRequest;
 use tower::balance::p2c::Balance as P2cBalance;
 use tower::discover::{Change, Discover, ServiceList};
@@ -16,7 +16,7 @@ where
     D: Discover<Service = S>,
     D::Key: Hash,
 {
-    discover: D,
+    discover: Option<D>,
     services: HashMap<D::Key, S>,
 }
 
@@ -46,27 +46,27 @@ where
         );
 
         Self {
-            discover,
+            discover: Some(discover),
             services: Default::default(),
         }
     }
 
-    fn update_pending_from_discover(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<(), D::Error>>> {
-        loop {
-            match ready!(Pin::new(&mut self.discover).poll_discover(cx)).transpose() {
-                Ok(None) => return Poll::Ready(None),
-                Ok(Some(Change::Remove(key))) => {
+    fn update_pending_from_discover(&mut self, cx: &mut Context<'_>) -> Result<(), D::Error> {
+        while let Some(discover) = &mut self.discover {
+            let Poll::Ready(change) = Pin::new(discover).poll_discover(cx) else {
+                break;
+            };
+            match change.transpose()? {
+                None => self.discover = None,
+                Some(Change::Remove(key)) => {
                     self.services.remove(&key);
                 }
-                Ok(Some(Change::Insert(key, svc))) => {
+                Some(Change::Insert(key, svc)) => {
                     self.services.insert(key, svc);
                 }
-                Err(error) => return Poll::Ready(Some(Err(error))),
             }
         }
+        Ok(())
     }
 }
 
@@ -82,19 +82,33 @@ where
     type Future = Ready<Result<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if let Poll::Ready(Some(Err(error))) = self.update_pending_from_discover(cx) {
-            return Poll::Ready(Err(error.into()));
-        }
+        self.update_pending_from_discover(cx).map_err(Into::into)?;
 
-        for s in self.services.values_mut() {
-            if let Poll::Ready(Ok(())) = s.poll_ready(cx) {
-                return Poll::Ready(Ok(()));
+        let mut ready = false;
+        let mut failure = None;
+        self.services.retain(|_, service| {
+            if ready {
+                return true;
             }
+            match service.poll_ready(cx) {
+                Poll::Ready(Ok(())) => ready = true,
+                Poll::Ready(Err(error)) => {
+                    failure = Some(error.into());
+                    return false;
+                }
+                Poll::Pending => {}
+            }
+            true
+        });
+
+        if ready {
+            Poll::Ready(Ok(()))
+        } else if self.services.is_empty() && self.discover.is_none() {
+            let error = failure.unwrap_or_else(|| "discovery ended without any services".into());
+            Poll::Ready(Err(error))
+        } else {
+            Poll::Pending
         }
-
-        cx.waker().wake_by_ref();
-
-        Poll::Pending
     }
 
     fn call(&mut self, req: &R) -> Self::Future {
@@ -120,10 +134,8 @@ where
 mod tests {
     use super::*;
     use crate::route::BlockCriteria;
-    use futures::stream;
+    use futures::{FutureExt, stream};
     use mockall::mock;
-    use std::time::Duration;
-    use tokio::time::timeout;
     use ton_tower::request::GetMasterchainInfo;
     use tower::ServiceExt;
     use tower::discover::Change;
@@ -166,18 +178,38 @@ mod tests {
         assert!(error.to_string().contains("discover failed"));
     }
 
-    #[tokio::test]
-    async fn returns_pending_when_no_services_and_discover_still_active() {
-        let discover = futures::stream::pending::<Result<Change<i32, MockService>, BoxError>>();
-        let mut router: Router<MockService, _> = Router::new(discover);
-        let deadline = Duration::from_millis(50);
+    #[test]
+    fn returns_pending_when_no_services_and_discover_still_active() {
+        let discover = stream::pending::<Result<Change<i32, MockService>, BoxError>>();
+        let mut router = Router::new(discover);
 
-        let future = ServiceExt::<&GetMasterchainInfo>::ready(&mut router);
-        let error = timeout(deadline, future)
-            .await
-            .err()
-            .expect("expected discover error");
+        let ready = ServiceExt::<&GetMasterchainInfo>::ready(&mut router).now_or_never();
 
-        assert!(error.to_string().contains("deadline has elapsed"));
+        assert!(ready.is_none());
+    }
+
+    #[test]
+    fn fails_when_discovery_ends_without_services() {
+        let discover = stream::empty::<Result<Change<i32, MockService>, BoxError>>();
+        let mut router = Router::new(discover);
+
+        let ready = ServiceExt::<&GetMasterchainInfo>::ready(&mut router).now_or_never();
+
+        assert!(matches!(ready, Some(Err(_))));
+    }
+
+    #[test]
+    fn forwards_failure_of_last_service_after_discovery_ends() {
+        let mut service = MockService::new();
+        service
+            .expect_poll_ready()
+            .once()
+            .returning(|_| Poll::Ready(Err("closed".into())));
+        let discover = stream::iter([Ok::<_, BoxError>(Change::Insert(1, service))]);
+        let mut router = Router::new(discover);
+
+        let ready = ServiceExt::<&GetMasterchainInfo>::ready(&mut router).now_or_never();
+
+        assert!(matches!(ready, Some(Err(e)) if e.to_string() == "closed"));
     }
 }

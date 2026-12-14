@@ -1,3 +1,4 @@
+use super::shared::SharedError;
 use futures::TryFutureExt;
 use futures::future::MapErr;
 use std::task::{Context, Poll};
@@ -10,6 +11,8 @@ pub enum Error {
     Custom(#[from] anyhow::Error),
     #[error(transparent)]
     Tower(#[from] tower::BoxError),
+    #[error(transparent)]
+    Shared(#[from] SharedError<tower::BoxError>),
 }
 
 #[derive(Default)]
