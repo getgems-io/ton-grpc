@@ -1,26 +1,30 @@
-use pin_project::{pin_project, pinned_drop};
+use metrics::Gauge;
+use pin_project::pin_project;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use tower::Service;
 use tower::load::Load;
-
-type Counter = Arc<std::sync::atomic::AtomicI32>;
 
 #[derive(Clone, Debug)]
 pub struct ConcurrencyMetric<S> {
     inner: S,
     liteserver_id: String,
-    inflight: Counter,
+    inflight: Gauge,
 }
 
 impl<S> ConcurrencyMetric<S> {
     pub fn new(inner: S, liteserver_id: String) -> Self {
+        metrics::describe_counter!("ton_liteserver_requests_total", "Total count of requests");
+        metrics::describe_gauge!("ton_liteserver_requests", "Number of concurrent requests");
+
+        let inflight =
+            metrics::gauge!("ton_liteserver_requests", "liteserver_id" => liteserver_id.clone());
+
         Self {
             inner,
             liteserver_id,
-            inflight: Counter::default(),
+            inflight,
         }
     }
 
@@ -44,34 +48,50 @@ where
     fn call(&mut self, req: Request) -> Self::Future {
         let req_type = std::any::type_name::<Request>();
 
-        metrics::counter!("ton_liteserver_requests_total", "liteserver_id" => self.liteserver_id.clone(), r"request_type" => req_type).increment(1);
+        metrics::counter!(
+            "ton_liteserver_requests_total",
+            "liteserver_id" => self.liteserver_id.clone(),
+            "request_type" => req_type
+        )
+        .increment(1);
 
         let future = self.inner.call(req);
 
-        ResponseFuture::new(future, Arc::clone(&self.inflight))
+        ResponseFuture::new(future, self.inflight.clone())
     }
 }
 
-#[pin_project(PinnedDrop)]
+impl<S: Load> Load for ConcurrencyMetric<S> {
+    type Metric = S::Metric;
+
+    fn load(&self) -> Self::Metric {
+        self.inner.load()
+    }
+}
+
+struct InFlight(Gauge);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.decrement(1);
+    }
+}
+
+#[pin_project]
 pub struct ResponseFuture<T> {
     #[pin]
     inner: T,
-    inflight: Counter,
+    inflight: Option<InFlight>,
 }
 
 impl<T> ResponseFuture<T> {
-    pub fn new(inner: T, inflight: Counter) -> ResponseFuture<T> {
-        inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pub fn new(inner: T, inflight: Gauge) -> ResponseFuture<T> {
+        inflight.increment(1);
 
-        Self { inner, inflight }
-    }
-}
-
-#[pinned_drop]
-impl<T> PinnedDrop for ResponseFuture<T> {
-    fn drop(self: Pin<&mut Self>) {
-        self.inflight
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            inner,
+            inflight: Some(InFlight(inflight)),
+        }
     }
 }
 
@@ -82,14 +102,53 @@ where
     type Output = Result<T, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.project().inner.poll(cx)
+        let this = self.project();
+        let result = ready!(this.inner.poll(cx));
+        this.inflight.take();
+        Poll::Ready(result)
     }
 }
 
-impl<T> Load for ConcurrencyMetric<T> {
-    type Metric = i32;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use std::convert::Infallible;
+    use std::future::ready;
+    use tower::load::Constant;
+    use tower::{ServiceExt, service_fn};
 
-    fn load(&self) -> Self::Metric {
-        self.inflight.load(std::sync::atomic::Ordering::Relaxed)
+    #[test]
+    fn forwards_the_inner_load() {
+        let service = ConcurrencyMetric::new(Constant::new((), 42), "node".into());
+
+        let load = service.load();
+
+        assert_eq!(load, 42);
+    }
+
+    #[tokio::test]
+    async fn prometheus_tracks_requests_across_clones_until_completion_or_cancellation() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let handle = recorder.handle();
+        let inner = service_fn(|()| ready(Ok::<_, Infallible>(())));
+        let mut service = ConcurrencyMetric::new(inner, "node".into());
+
+        let cancelled = service.clone().ready().await.unwrap().call(());
+        let mut completed = service.ready().await.unwrap().call(());
+        let active = handle.render();
+        (&mut completed).await.unwrap();
+        let remaining = handle.render();
+        drop(completed);
+        drop(cancelled);
+        let idle = handle.render();
+
+        assert!(active.contains(r#"ton_liteserver_requests{liteserver_id="node"} 2"#));
+        assert!(remaining.contains(r#"ton_liteserver_requests{liteserver_id="node"} 1"#));
+        assert!(idle.contains(r#"ton_liteserver_requests{liteserver_id="node"} 0"#));
+        assert!(idle.contains(
+            r#"ton_liteserver_requests_total{liteserver_id="node",request_type="()"} 2"#
+        ));
     }
 }

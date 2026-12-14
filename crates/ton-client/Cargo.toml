@@ -25,6 +25,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 url = { version = "2.5.9", features = ["serde"] }
 
 [dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
 ton-liteserver-client = { path = "../ton-liteserver-client"}
 tonlibjson-client = { path = "../tonlibjson-client"}
 rstest = "0.29.1"

@@ -15,7 +15,6 @@ use ton_tower::actor::{AbortOnDropHandle, Actor};
 use ton_tower::request::{GetBlockHeader, GetMasterchainInfo, GetShards, LookUpBlockBySeqno, Sync};
 use ton_tower::response::{BlockHeader, BlockIdExt, MasterchainInfo};
 use tower::ServiceExt;
-use tower::load::Load;
 
 #[derive(Clone)]
 pub struct LastBlockDiscoverActorHandle {
@@ -31,11 +30,9 @@ impl LastBlockDiscoverActorHandle {
             + RequestHandler<LookUpBlockBySeqno>
             + RequestHandler<GetBlockHeader>
             + RequestHandler<GetShards>
-            + Load
             + Clone
             + std::marker::Sync
             + 'static,
-        S::Metric: Into<f64>,
     {
         let (mtx, mrx) = tokio::sync::watch::channel(None);
 
@@ -72,11 +69,9 @@ where
         + RequestHandler<LookUpBlockBySeqno>
         + RequestHandler<GetBlockHeader>
         + RequestHandler<GetShards>
-        + Load
         + Clone
         + std::marker::Sync
         + 'static,
-    S::Metric: Into<f64>,
 {
     type Output = Never;
 
@@ -86,9 +81,6 @@ where
 
         loop {
             timer.tick().await;
-
-            metrics::gauge!("ton_liteserver_requests", "liteserver_id" => self.id.clone())
-                .set(self.client.load().into());
 
             match self.next().await {
                 Ok(Some(info)) => {
@@ -108,11 +100,9 @@ where
         + RequestHandler<LookUpBlockBySeqno>
         + RequestHandler<GetBlockHeader>
         + RequestHandler<GetShards>
-        + Load
         + Clone
         + std::marker::Sync
         + 'static,
-    S::Metric: Into<f64>,
 {
     pub fn new(
         id: String,
