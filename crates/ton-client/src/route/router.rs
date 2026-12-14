@@ -1,130 +1,35 @@
-use crate::pool::{DiscoveredNodes, Snapshot};
-use crate::route::{Error, Route, Routed, ToRoute, choose};
-use futures::StreamExt;
-use itertools::Either;
-use std::future::{Ready, ready};
-use std::hash::Hash;
-use std::task::{Context, Poll};
-use tokio_stream::wrappers::WatchStream;
-use ton_tower::IntoRequest;
-use tower::balance::p2c::Balance as P2cBalance;
-use tower::discover::{Discover, ServiceList};
-use tower::{BoxError, Service};
+use crate::route::{Error, Route, Routed, choose};
+use std::sync::Arc;
 
+/// Selects nodes from a fixed pool snapshot using their current block ranges.
+#[derive(Clone)]
 pub struct Router<S> {
-    nodes: DiscoveredNodes<S>,
-    pending: Vec<S>,
-    updates: Option<WatchStream<Snapshot<S>>>,
+    nodes: Arc<[S]>,
 }
 
-impl<S: Clone> Clone for Router<S> {
-    fn clone(&self) -> Self {
+impl<S> Router<S> {
+    pub fn new(nodes: impl Into<Arc<[S]>>) -> Self {
         Self {
-            nodes: self.nodes.clone(),
-            pending: Vec::new(),
-            updates: None,
+            nodes: nodes.into(),
         }
     }
 }
 
-impl<S: Clone + Send + Sync + 'static> Router<S> {
-    pub fn new<D>(discover: D) -> Self
-    where
-        D: Discover<Service = S, Error: Into<BoxError>, Key: Hash + Send> + Send + 'static,
-    {
-        metrics::describe_counter!("ton_router_miss_count", "Count of misses in router");
-        metrics::describe_counter!(
-            "ton_router_delayed_count",
-            "Count of delayed requests in router"
-        );
-
-        Self {
-            nodes: DiscoveredNodes::new(discover),
-            pending: Vec::new(),
-            updates: None,
-        }
-    }
-
-    fn poll_nodes<R>(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>>
-    where
-        S: Service<R, Error: Into<BoxError>>,
-    {
-        let (snapshot, changed) = self.nodes.snapshot_and_update();
-        let nodes = snapshot?;
-        let candidates = if changed || self.pending.is_empty() {
-            self.pending.clear();
-            Either::Left(nodes.iter().cloned())
-        } else {
-            Either::Right(std::mem::take(&mut self.pending).into_iter())
-        };
-        let mut last_error = None;
-        for mut node in candidates {
-            match node.poll_ready(cx) {
-                Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
-                Poll::Ready(Err(error)) => last_error = Some(error),
-                Poll::Pending => self.pending.push(node),
-            }
-        }
-
-        if self.pending.is_empty()
-            && let Some(error) = last_error
-        {
-            return Poll::Ready(Err(error.into()));
-        }
-        Poll::Pending
-    }
-}
-
-impl<S, R> Service<&R> for Router<S>
-where
-    R: ToRoute + IntoRequest,
-    S: Service<R::Request, Error: Into<BoxError>> + Routed + Clone + Send + Sync + 'static,
-{
-    type Response = P2cBalance<ServiceList<Vec<S>>, R::Request>;
-    type Error = BoxError;
-    type Future = Ready<Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        loop {
-            if let Poll::Ready(result) = self.poll_nodes::<R::Request>(cx) {
-                // Release readiness permits before P2C polls the selected nodes.
-                self.pending.clear();
-                self.updates = None;
-                return Poll::Ready(result);
-            }
-
-            let updates = self.updates.get_or_insert_with(|| self.nodes.changes());
-            match updates.poll_next_unpin(cx) {
-                Poll::Ready(Some(_)) => continue,
-                Poll::Ready(None) if self.pending.is_empty() => {
-                    return Poll::Ready(Err(Error::RouteUnknown.into()));
-                }
-                _ => return Poll::Pending,
-            }
-        }
-    }
-
-    fn call(&mut self, req: &R) -> Self::Future {
-        let nodes = match self.nodes.snapshot() {
-            Ok(nodes) => nodes,
-            Err(error) => return ready(Err(error.into())),
-        };
-        let services = match choose(&req.to_route(), nodes.iter()) {
+impl<S: Routed + Clone> Router<S> {
+    /// Unknown blocks fall back to the latest nodes. Known blocks that are
+    /// still syncing return [`Error::RouteNotAvailable`] so callers can retry.
+    pub fn route(&self, route: Route) -> Result<Vec<S>, Error> {
+        match choose(&route, self.nodes.iter()) {
             Err(Error::RouteUnknown) => {
                 metrics::counter!("ton_router_miss_count").increment(1);
-                choose(&Route::Latest, nodes.iter())
+                choose(&Route::Latest, self.nodes.iter())
             }
             Err(Error::RouteNotAvailable) => {
                 metrics::counter!("ton_router_delayed_count").increment(1);
                 Err(Error::RouteNotAvailable)
             }
             Ok(services) => Ok(services),
-        };
-        ready(
-            services
-                .map(|services| P2cBalance::new(ServiceList::new(services)))
-                .map_err(Into::into),
-        )
+        }
     }
 }
 
@@ -132,97 +37,122 @@ where
 mod tests {
     use super::*;
     use crate::route::BlockCriteria;
-    use futures::stream;
-    use mockall::mock;
-    use tokio::sync::mpsc;
-    use tokio_stream::wrappers::ReceiverStream;
-    use ton_tower::request::GetMasterchainInfo;
-    use tower::ServiceExt;
-    use tower::discover::Change;
+    use crate::route::registry::Registry;
+    use rstest::rstest;
+    use std::rc::Rc;
+    use ton_tower::response::{BlockHeader, BlockIdExt};
 
-    mock! {
-        Service {}
+    #[rstest]
+    #[case::seqno(BlockCriteria::Seqno { shard: i64::MIN, seqno: 21 })]
+    #[case::logical_time(BlockCriteria::LogicalTime { address: [0; 32], lt: 210 })]
+    fn routing_tracks_blocks_becoming_available_and_then_pruned(#[case] criteria: BlockCriteria) {
+        let archive = node(10, 20);
+        let latest = node(30, 40);
+        let router = Router::new([archive.clone(), latest.clone()]);
+        let route = Route::Block {
+            chain: -1,
+            criteria,
+        };
+        archive.upsert_right_end(&header(22).id);
 
-        impl Clone for Service {
-            fn clone(&self) -> Self;
+        let pending = router.route(route);
+        archive.upsert_right(&header(22));
+        let available = router.route(route).unwrap();
+        archive.upsert_left(&header(22));
+        let fallback = router.route(route).unwrap();
+
+        assert!(matches!(pending, Err(Error::RouteNotAvailable)));
+        assert!(matches!(&available[..], [node] if Rc::ptr_eq(node, &archive)));
+        assert!(matches!(&fallback[..], [node] if Rc::ptr_eq(node, &latest)));
+    }
+
+    #[test]
+    fn latest_tracks_nodes_catching_up_and_overtaking_each_other() {
+        let first = node(10, 20);
+        let second = node(10, 19);
+        let router = Router::new([first.clone(), second.clone()]);
+
+        let initial = router.route(Route::Latest).unwrap();
+        second.upsert_right(&header(20));
+        let tied = router.route(Route::Latest).unwrap();
+        second.upsert_right(&header(21));
+        let current = router.route(Route::Latest).unwrap();
+
+        assert!(matches!(&initial[..], [node] if Rc::ptr_eq(node, &first)));
+        assert_eq!(tied.len(), 2);
+        assert!(matches!(&current[..], [node] if Rc::ptr_eq(node, &second)));
+    }
+
+    #[test]
+    fn unknown_block_stays_unknown_until_a_latest_node_is_available() {
+        let node = Rc::new(Registry::default());
+        let router = Router::new([node.clone()]);
+        let route = Route::Block {
+            chain: -1,
+            criteria: BlockCriteria::Seqno {
+                shard: i64::MIN,
+                seqno: 1,
+            },
+        };
+
+        let unknown = router.route(route);
+        node.upsert_left(&header(10));
+        node.upsert_right(&header(20));
+        let fallback = router.route(route).unwrap();
+
+        assert!(matches!(unknown, Err(Error::RouteUnknown)));
+        assert!(matches!(&fallback[..], [selected] if Rc::ptr_eq(selected, &node)));
+    }
+
+    impl Routed for Rc<Registry> {
+        fn contains(&self, chain: &i32, criteria: &BlockCriteria) -> bool {
+            self.as_ref().contains(chain, criteria, false)
         }
 
-        impl Service<GetMasterchainInfo> for Service {
-            type Response = ();
-            type Error = BoxError;
-            type Future = Ready<Result<(), BoxError>>;
-
-            fn poll_ready<'a>(&mut self, _cx: &mut Context<'a>) -> Poll<Result<(), BoxError>>;
-            fn call(&mut self, _req: GetMasterchainInfo) -> Ready<Result<(), BoxError>>;
+        fn contains_not_available(&self, chain: &i32, criteria: &BlockCriteria) -> bool {
+            self.as_ref().contains(chain, criteria, true)
         }
 
-        impl Routed for Service {
-            fn contains(&self, _chain: &i32, _criteria: &BlockCriteria) -> bool;
-            fn contains_not_available(&self, _chain: &i32, _criteria: &BlockCriteria) -> bool;
-            fn last_seqno(&self) -> Option<i32>;
+        fn last_seqno(&self) -> Option<i32> {
+            self.get_last_seqno(&(-1, i64::MIN))
         }
     }
 
-    #[tokio::test]
-    async fn discovery_error_reaches_all_router_clones() {
-        let discover = stream::iter(vec![Err::<Change<i32, MockService>, BoxError>(
-            "discover failed".into(),
-        )]);
-        let mut router = Router::new(discover);
-        let mut other = router.clone();
-
-        let (first, second) = tokio::join!(
-            ServiceExt::<&GetMasterchainInfo>::ready(&mut router),
-            ServiceExt::<&GetMasterchainInfo>::ready(&mut other),
-        );
-
-        assert_eq!(first.err().unwrap().to_string(), "discover failed");
-        assert_eq!(second.err().unwrap().to_string(), "discover failed");
+    fn node(first: i32, last: i32) -> Rc<Registry> {
+        let registry = Rc::new(Registry::default());
+        registry.upsert_left(&header(first));
+        registry.upsert_right(&header(last));
+        registry
     }
 
-    #[tokio::test]
-    async fn returns_pending_when_no_services_and_discover_still_active() {
-        let discover = stream::pending::<Result<Change<i32, MockService>, BoxError>>();
-        let mut router = Router::new(discover);
-
-        let result = futures::poll!(ServiceExt::<&GetMasterchainInfo>::ready(&mut router));
-
-        assert!(result.is_pending());
-    }
-
-    #[tokio::test]
-    async fn discovery_runs_until_the_last_router_is_dropped() {
-        let (tx, rx) = mpsc::channel::<Result<Change<i32, MockService>, BoxError>>(1);
-        let router = Router::new(ReceiverStream::new(rx));
-        let other = router.clone();
-        tx.send(Ok(Change::Remove(1))).await.unwrap();
-
-        drop(router);
-        let active = tx.send(Ok(Change::Remove(2))).await;
-        drop(other);
-        tx.closed().await;
-
-        assert!(active.is_ok());
-    }
-
-    #[tokio::test]
-    async fn reports_readiness_failure_when_no_node_can_wake_the_router() {
-        let (tx, rx) = mpsc::channel(1);
-        let discover = ReceiverStream::new(rx).take(1).map(Ok::<_, BoxError>);
-        let mut router = Router::new(discover);
-        tx.send(Change::Insert(1, failing_node())).await.unwrap();
-        tx.closed().await;
-
-        let result = futures::poll!(ServiceExt::<&GetMasterchainInfo>::ready(&mut router));
-
-        assert!(matches!(result, Poll::Ready(Err(e)) if e.to_string() == "node failed"));
-    }
-
-    fn failing_node() -> MockService {
-        let mut node = MockService::new();
-        node.expect_clone().returning(failing_node);
-        node.expect_poll_ready()
-            .returning(|_| Poll::Ready(Err("node failed".into())));
-        node
+    fn header(seqno: i32) -> BlockHeader {
+        let start_lt = i64::from(seqno) * 10;
+        BlockHeader {
+            id: BlockIdExt {
+                workchain: -1,
+                shard: i64::MIN,
+                seqno,
+                root_hash: String::new(),
+                file_hash: String::new(),
+            },
+            start_lt,
+            end_lt: start_lt + 9,
+            global_id: 0,
+            version: 0,
+            flags: 0,
+            after_merge: false,
+            after_split: false,
+            before_split: false,
+            want_merge: false,
+            want_split: false,
+            validator_list_hash_short: 0,
+            catchain_seqno: 0,
+            min_ref_mc_seqno: 0,
+            is_key_block: false,
+            prev_key_block_seqno: 0,
+            gen_utime: 0,
+            vert_seqno: 0,
+            prev_blocks: Vec::new(),
+        }
     }
 }
