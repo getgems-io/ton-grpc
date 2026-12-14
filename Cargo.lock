@@ -3819,6 +3819,7 @@ dependencies = [
  "anyhow",
  "futures",
  "metrics",
+ "metrics-exporter-prometheus",
  "mockall",
  "pin-project",
  "thiserror 2.0.21",

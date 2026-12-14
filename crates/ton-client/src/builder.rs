@@ -107,7 +107,7 @@ impl<F> TonClientBuilder<F> {
             config_source,
             timeout: Duration::from_secs(10),
             ewma_default_rtt: Duration::from_millis(70),
-            ewma_decay: Duration::from_millis(1),
+            ewma_decay: Duration::from_secs(10),
             retry_enabled: true,
             retry_budget_ttl: Duration::from_secs(10),
             retry_min_per_sec: 10,
@@ -261,4 +261,80 @@ pub fn read_ton_config_from_url_stream(
     IntervalStream::new(interval)
         .map(move |_| url.clone())
         .then(load_ton_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlockCriteria, Routed};
+    use std::convert::Infallible;
+    use ton_tower::request::Sync;
+    use tower::{ServiceExt, discover::ServiceList, service_fn, util::BoxService};
+
+    const FAST: Duration = Duration::from_millis(100);
+    const SLOW: Duration = Duration::from_millis(250);
+
+    #[tokio::test(start_paused = true)]
+    async fn p2c_prefers_the_faster_node_for_sequential_requests() {
+        let pool = warmed_pool().await;
+
+        let mut fast_requests = 0;
+        for _ in 0..32 {
+            if pool.clone().oneshot(Sync::default()).await.unwrap() == FAST {
+                fast_requests += 1;
+            }
+        }
+
+        assert_eq!(fast_requests, 32);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn p2c_uses_the_slower_node_when_the_faster_node_is_busy() {
+        let pool = warmed_pool().await;
+        let request = || pool.clone().oneshot(Sync::default());
+
+        let routes = tokio::try_join!(biased; request(), request(), request()).unwrap();
+
+        assert_eq!(routes, (FAST, FAST, SLOW));
+    }
+
+    type Node = ConcurrencyMetric<
+        ConcurrencyLimit<SharedService<PeakEwma<BoxService<Sync, Duration, Infallible>>>>,
+    >;
+
+    impl Routed for Node {
+        fn contains(&self, _: &i32, _: &BlockCriteria) -> bool {
+            true
+        }
+
+        fn contains_not_available(&self, _: &i32, _: &BlockCriteria) -> bool {
+            false
+        }
+
+        fn last_seqno(&self) -> Option<i32> {
+            Some(1)
+        }
+    }
+
+    async fn warmed_pool() -> SharedService<Balance<Node, ServiceList<[Node; 2]>>> {
+        let defaults = TonClientBuilder::<()>::default();
+        let mut nodes: [Node; 2] = [FAST, SLOW].map(|latency| {
+            let service = service_fn(move |_: Sync| async move {
+                tokio::time::sleep(latency).await;
+                Ok(latency)
+            });
+            let ewma = PeakEwma::new(
+                BoxService::new(service),
+                defaults.ewma_default_rtt,
+                defaults.ewma_decay.as_nanos() as f64,
+                CompleteOnResponse::default(),
+            );
+            let limited = ConcurrencyLimit::new(SharedService::new(ewma), 256);
+            ConcurrencyMetric::new(limited, format!("{latency:?}"))
+        });
+        for node in &mut nodes {
+            node.oneshot(Sync::default()).await.unwrap();
+        }
+        SharedService::new(Balance::new(ServiceList::new(nodes)))
+    }
 }

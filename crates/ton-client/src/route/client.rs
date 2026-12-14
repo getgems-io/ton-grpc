@@ -46,12 +46,10 @@ where
         + RequestHandler<LookUpBlockBySeqno>
         + RequestHandler<GetBlockHeader>
         + RequestHandler<GetShards>
-        + Load
         + Clone
         + Send
         + std::marker::Sync
         + 'static,
-    S::Metric: Into<f64>,
 {
     pub fn new(id: String, client: S) -> Self {
         metrics::describe_counter!(
@@ -66,8 +64,6 @@ where
             "ton_liteserver_first_seqno",
             "The seqno of the first block that is available for the liteserver to request"
         );
-        metrics::describe_gauge!("ton_liteserver_requests_total", "Total count of requests");
-        metrics::describe_gauge!("ton_liteserver_requests", "Number of concurrent requests");
 
         let registry = Arc::new(Registry::default());
 

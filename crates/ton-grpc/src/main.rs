@@ -92,7 +92,7 @@ struct AppArgs {
 
     #[clap(long, value_parser = parse_duration, default_value = "70ms")]
     ewma_default_rtt: Duration,
-    #[clap(long, value_parser = parse_duration, default_value = "1ms")]
+    #[clap(long, value_parser = parse_duration, default_value = "10s")]
     ewma_decay: Duration,
 }
 
