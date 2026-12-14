@@ -1,14 +1,12 @@
 use crate::{
     Client, RoutedClient, TonService,
-    pool::{Balance, LiteServerDiscoverError, LiteServerDiscoverHandle},
+    pool::{Balance, LiteServerDiscoverHandle},
 };
 use futures::{Stream, StreamExt, TryStreamExt, stream};
-use std::{future::ready, path::PathBuf, pin::Pin, time::Duration};
+use std::{future::ready, path::PathBuf, time::Duration};
 use tokio::time::{Interval, MissedTickBehavior};
 use tokio_stream::wrappers::IntervalStream;
-use ton_config::{
-    LiteServerId, TonConfig, default_ton_config_url, load_ton_config, read_ton_config,
-};
+use ton_config::{TonConfig, default_ton_config_url, load_ton_config, read_ton_config};
 use ton_tower::{
     request::GetMasterchainInfo,
     service::{
@@ -30,25 +28,18 @@ use tower::{
 };
 use url::Url;
 
-pub type ReconnectingClient<F> = Reconnect<RateLimit<F>, TonConfig>;
+type ReconnectingClient<F> = Reconnect<RateLimit<F>, TonConfig>;
 
-pub type WrappedCursor<F> = RoutedClient<
+type PoolNode<F> = RoutedClient<
     ConcurrencyMetric<
         ConcurrencyLimit<SharedService<ErrorService<Timeout<PeakEwma<ReconnectingClient<F>>>>>>,
     >,
 >;
 
-pub type BoxClientDiscover<F> = Pin<
-    Box<
-        dyn Stream<Item = Result<Change<LiteServerId, WrappedCursor<F>>, LiteServerDiscoverError>>
-            + Send,
-    >,
->;
-
-pub type SharedBalance<F> = SharedService<Balance<WrappedCursor<F>, BoxClientDiscover<F>>>;
+type PoolBalance<F> = Balance<PoolNode<F>>;
 
 pub type PoolTransport<F> =
-    ErrorService<Timeout<Either<Retry<RetryPolicy, SharedBalance<F>>, SharedBalance<F>>>>;
+    ErrorService<Timeout<Either<Retry<RetryPolicy, PoolBalance<F>>, PoolBalance<F>>>>;
 
 #[derive(Debug)]
 pub enum ConfigSource {
@@ -171,31 +162,30 @@ impl<F> TonClientBuilder<F> {
         anyhow::Error: From<F::Error>,
     {
         tracing::debug!(config_source = ?self.config_source);
-        let stream: Pin<Box<dyn Stream<Item = Result<TonConfig, anyhow::Error>> + Send>> =
-            match self.config_source {
-                ConfigSource::File { path } => {
-                    let mut interval = tokio::time::interval(Duration::from_secs(1));
-                    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                    read_ton_config_from_file_stream(path, interval).boxed()
-                }
-                ConfigSource::Url { url, interval } => {
-                    let mut interval = tokio::time::interval(interval);
-                    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                    read_ton_config_from_url_stream(url, interval).boxed()
-                }
-                ConfigSource::Config { config } => stream::once(ready(Ok(config))).boxed(),
-            };
-        let lite_server_discover = LiteServerDiscoverHandle::new(stream);
-        let factory = self.factory;
-        let client_discover = lite_server_discover.map_ok(move |change| {
-            let mk = ServiceBuilder::new()
-                .rate_limit(1, Duration::from_secs(60))
-                .service(factory.clone());
-
-            match change {
-                Change::Insert(k, config) => Change::Insert(k, Reconnect::new(mk, config)),
-                Change::Remove(k) => Change::Remove(k),
+        let lite_server_discover = match self.config_source {
+            ConfigSource::File { path } => {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                LiteServerDiscoverHandle::new(read_ton_config_from_file_stream(path, interval))
             }
+            ConfigSource::Url { url, interval } => {
+                let mut interval = tokio::time::interval(interval);
+                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                LiteServerDiscoverHandle::new(read_ton_config_from_url_stream(url, interval))
+            }
+            ConfigSource::Config { config } => {
+                LiteServerDiscoverHandle::new(stream::once(ready(anyhow::Ok(config))))
+            }
+        };
+        let factory = self.factory;
+        let client_discover = lite_server_discover.map_ok(move |change| match change {
+            Change::Insert(id, config) => {
+                let limited = ServiceBuilder::new()
+                    .rate_limit(1, Duration::from_secs(60))
+                    .service(factory.clone());
+                Change::Insert(id, Reconnect::new(limited, config))
+            }
+            Change::Remove(id) => Change::Remove(id),
         });
 
         let ewma_discover = PeakEwmaDiscover::new::<GetMasterchainInfo>(
@@ -205,23 +195,21 @@ impl<F> TonClientBuilder<F> {
             CompleteOnResponse::default(),
         );
 
-        let cursor_client_discover = ewma_discover
-            .map_ok(|s| match s {
-                Change::Insert(k, v) => {
-                    let svc = ServiceBuilder::new()
-                        .layer_fn(|svc| RoutedClient::new(k.to_string(), svc))
-                        .layer_fn(|svc| ConcurrencyMetric::new(svc, k.to_string()))
-                        .layer(ConcurrencyLimitLayer::new(256))
-                        .layer(SharedLayer)
-                        .layer(ErrorLayer)
-                        .layer(TimeoutLayer::new(Duration::from_secs(5)))
-                        .service(v);
+        let nodes = ewma_discover.map_ok(|change| match change {
+            Change::Insert(id, client) => {
+                let svc = ServiceBuilder::new()
+                    .layer_fn(|svc| RoutedClient::new(id.to_string(), svc))
+                    .layer_fn(|svc| ConcurrencyMetric::new(svc, id.to_string()))
+                    .layer(ConcurrencyLimitLayer::new(256))
+                    .layer(SharedLayer)
+                    .layer(ErrorLayer)
+                    .layer(TimeoutLayer::new(Duration::from_secs(5)))
+                    .service(client);
 
-                    Change::Insert(k, svc)
-                }
-                Change::Remove(k) => Change::Remove(k),
-            })
-            .boxed();
+                Change::Insert(id, svc)
+            }
+            Change::Remove(id) => Change::Remove(id),
+        });
 
         let svc = ServiceBuilder::new()
             .layer_fn(Client::new)
@@ -238,8 +226,7 @@ impl<F> TonClientBuilder<F> {
                     self.retry_max_delay,
                 ))
             }))
-            .layer(SharedLayer)
-            .service(Balance::new(cursor_client_discover));
+            .service(Balance::new(nodes));
 
         Ok(svc)
     }
@@ -268,6 +255,8 @@ mod tests {
     use super::*;
     use crate::{BlockCriteria, Routed};
     use std::convert::Infallible;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
     use ton_tower::request::Sync;
     use tower::{ServiceExt, discover::ServiceList, service_fn, util::BoxService};
 
@@ -298,6 +287,60 @@ mod tests {
         assert_eq!(routes, (FAST, FAST, SLOW));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn clones_pick_up_node_changes_while_a_request_is_in_flight() {
+        let [fast, slow] = warmed_nodes(1).await;
+        let (tx, rx) = mpsc::channel(1);
+        let discover = ReceiverStream::new(rx).take(3).map(Ok::<_, Infallible>);
+        let mut pool = Balance::new(discover);
+        let other = pool.clone();
+        tx.send(Change::Insert(1, fast)).await.unwrap();
+        ServiceExt::<Sync>::ready(&mut pool).await.unwrap();
+
+        let inflight = pool.call(Sync::default());
+        let routes = tokio::try_join!(
+            biased;
+            inflight,
+            other.oneshot(Sync::default()),
+            async {
+                tx.send(Change::Insert(2, slow)).await.unwrap();
+                tx.send(Change::Remove(1)).await.unwrap();
+                tx.closed().await;
+                pool.oneshot(Sync::default()).await
+            }
+        )
+        .unwrap();
+
+        assert_eq!(routes, (FAST, SLOW, SLOW));
+    }
+
+    #[tokio::test]
+    async fn both_router_clones_wake_when_one_node_reconnects() {
+        let (connect, connecting) = tokio::sync::oneshot::channel();
+        let mut connecting = Some(connecting);
+        let factory = service_fn(move |()| connecting.take().unwrap());
+        let client = Reconnect::new(factory, ()).map_err(|_| unreachable!());
+        let node = test_node(BoxService::new(client), 256, "one".into());
+        let (tx, rx) = mpsc::channel(1);
+        let pool = Balance::new(ReceiverStream::new(rx).take(1).map(Ok::<_, Infallible>));
+        tx.send(Change::Insert(1, node)).await.unwrap();
+        tx.closed().await;
+        let mut waiting = [pool.clone(), pool]
+            .into_iter()
+            .map(|pool| pool.oneshot(Sync::default()))
+            .collect::<stream::FuturesUnordered<_>>();
+        let pending = futures::poll!(waiting.next());
+
+        let connected = connect.send(service_fn(|_: Sync| ready(Ok::<_, Infallible>(FAST))));
+        let first = futures::poll!(waiting.next());
+        let second = futures::poll!(waiting.next());
+
+        assert!(pending.is_pending());
+        assert!(connected.is_ok());
+        assert!(matches!(first, std::task::Poll::Ready(Some(Ok(FAST)))));
+        assert!(matches!(second, std::task::Poll::Ready(Some(Ok(FAST)))));
+    }
+
     type Node = ConcurrencyMetric<
         ConcurrencyLimit<SharedService<PeakEwma<BoxService<Sync, Duration, Infallible>>>>,
     >;
@@ -316,25 +359,37 @@ mod tests {
         }
     }
 
-    async fn warmed_pool() -> SharedService<Balance<Node, ServiceList<[Node; 2]>>> {
-        let defaults = TonClientBuilder::<()>::default();
+    async fn warmed_pool() -> Balance<Node> {
+        Balance::new(ServiceList::new(warmed_nodes(256).await))
+    }
+
+    async fn warmed_nodes(limit: usize) -> [Node; 2] {
         let mut nodes: [Node; 2] = [FAST, SLOW].map(|latency| {
             let service = service_fn(move |_: Sync| async move {
                 tokio::time::sleep(latency).await;
                 Ok(latency)
             });
-            let ewma = PeakEwma::new(
-                BoxService::new(service),
-                defaults.ewma_default_rtt,
-                defaults.ewma_decay.as_nanos() as f64,
-                CompleteOnResponse::default(),
-            );
-            let limited = ConcurrencyLimit::new(SharedService::new(ewma), 256);
-            ConcurrencyMetric::new(limited, format!("{latency:?}"))
+            test_node(BoxService::new(service), limit, format!("{latency:?}"))
         });
         for node in &mut nodes {
             node.oneshot(Sync::default()).await.unwrap();
         }
-        SharedService::new(Balance::new(ServiceList::new(nodes)))
+        nodes
+    }
+
+    fn test_node(
+        service: BoxService<Sync, Duration, Infallible>,
+        limit: usize,
+        id: String,
+    ) -> Node {
+        let defaults = TonClientBuilder::<()>::default();
+        let ewma = PeakEwma::new(
+            service,
+            defaults.ewma_default_rtt,
+            defaults.ewma_decay.as_nanos() as f64,
+            CompleteOnResponse::default(),
+        );
+        let limited = ConcurrencyLimit::new(SharedService::new(ewma), limit);
+        ConcurrencyMetric::new(limited, id)
     }
 }

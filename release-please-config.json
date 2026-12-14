@@ -44,7 +44,8 @@
             "release-type": "rust"
         },
         "crates/ton-client": {
-            "release-type": "rust"
+            "release-type": "rust",
+            "bump-minor-pre-major": true
         },
         "crates/ton-contract": {
             "release-type": "rust"
