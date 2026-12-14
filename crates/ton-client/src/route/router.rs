@@ -51,18 +51,25 @@ where
         }
     }
 
-    fn update_pending_from_discover(&mut self, cx: &mut Context<'_>) -> Result<(), D::Error> {
+    fn update_pending_from_discover(&mut self, cx: &mut Context<'_>) -> Result<(), BoxError> {
         while let Some(discover) = &mut self.discover {
             let Poll::Ready(change) = Pin::new(discover).poll_discover(cx) else {
                 break;
             };
-            match change.transpose()? {
+            match change {
                 None => self.discover = None,
-                Some(Change::Remove(key)) => {
+                Some(Ok(Change::Remove(key))) => {
                     self.services.remove(&key);
                 }
-                Some(Change::Insert(key, svc)) => {
+                Some(Ok(Change::Insert(key, svc))) => {
                     self.services.insert(key, svc);
+                }
+                Some(Err(error)) => {
+                    let error = error.into();
+                    if self.services.is_empty() {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, "discovery failed, keeping existing services");
                 }
             }
         }
@@ -82,7 +89,7 @@ where
     type Future = Ready<Result<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.update_pending_from_discover(cx).map_err(Into::into)?;
+        self.update_pending_from_discover(cx)?;
 
         let mut ready = false;
         let mut failure = None;
@@ -134,9 +141,12 @@ where
 mod tests {
     use super::*;
     use crate::route::BlockCriteria;
-    use futures::{FutureExt, stream};
+    use futures::{FutureExt, StreamExt, stream};
     use mockall::mock;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
     use ton_tower::request::GetMasterchainInfo;
+    use ton_tower::service::shared::SharedService;
     use tower::ServiceExt;
     use tower::discover::Change;
 
@@ -176,6 +186,44 @@ mod tests {
             .unwrap();
 
         assert!(error.to_string().contains("discover failed"));
+    }
+
+    #[tokio::test]
+    async fn keeps_routing_across_clones_when_discovery_fails_after_startup() {
+        let mut service = MockService::new();
+        service
+            .expect_poll_ready()
+            .returning(|_| Poll::Ready(Ok(())));
+        service.expect_last_seqno().return_const(Some(42));
+        service.expect_clone().returning(MockService::new);
+        let (tx, rx) = mpsc::channel::<Result<_, BoxError>>(1);
+        let router = SharedService::new(Router::new(ReceiverStream::new(rx)));
+        let request = GetMasterchainInfo::default();
+        tx.send(Ok(Change::Insert(1, service))).await.unwrap();
+        router.clone().oneshot(&request).await.unwrap();
+
+        tx.send(Err("discover failed".into())).await.unwrap();
+        drop(tx);
+        let first = router.clone().oneshot(&request).await;
+        let second = router.oneshot(&request).await;
+
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+    }
+
+    #[test]
+    fn applies_removals_after_a_discovery_error() {
+        let discover = stream::iter([
+            Ok(Change::Insert(1, MockService::new())),
+            Err::<_, BoxError>("discover failed".into()),
+            Ok(Change::Remove(1)),
+        ])
+        .chain(stream::pending());
+        let mut router = Router::new(discover);
+
+        let ready = ServiceExt::<&GetMasterchainInfo>::ready(&mut router).now_or_never();
+
+        assert!(ready.is_none());
     }
 
     #[test]
