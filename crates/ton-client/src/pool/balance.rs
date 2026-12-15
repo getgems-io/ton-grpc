@@ -1,11 +1,16 @@
 use super::discover::{DiscoveredNodes, Nodes};
 use crate::route::{Error, Routed, Router, ToRoute};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, select_all};
 use std::fmt::Debug;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
 use std::hash::Hash;
+use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::futures::OwnedNotified;
+use tokio::time::{Instant, Sleep, sleep, timeout_at};
 use ton_tower::IntoRequest;
+use ton_tower::service::timeout::RouteTimeout;
 use tower::balance::p2c::Balance as P2cBalance;
 use tower::discover::{Discover, ServiceList};
 use tower::load::Load;
@@ -14,9 +19,20 @@ use tower::{BoxError, Service};
 /// Routes each attempt independently. A fixed router always accepts requests.
 /// With discovery, readiness waits for a nonempty snapshot. Only P2C reserves
 /// capacity, once the request and its route are known.
-#[derive(Clone)]
 pub struct Balance<S> {
     router: Router<S>,
+    route_timeout: Duration,
+    waiting: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S: Clone> Clone for Balance<S> {
+    fn clone(&self) -> Self {
+        Self {
+            router: self.router.clone(),
+            route_timeout: self.route_timeout,
+            waiting: None,
+        }
+    }
 }
 
 impl<S> Balance<S> {
@@ -26,7 +42,16 @@ impl<S> Balance<S> {
             "ton_router_delayed_count",
             "Count of delayed requests in router"
         );
-        Self { router }
+        Self {
+            router,
+            route_timeout: Duration::from_secs(10),
+            waiting: None,
+        }
+    }
+
+    pub fn with_route_timeout(mut self, timeout: Duration) -> Self {
+        self.route_timeout = timeout;
+        self
     }
 
     pub(crate) fn from_nodes(nodes: DiscoveredNodes<S>) -> Self {
@@ -63,7 +88,21 @@ where
     type Future = BoxFuture<'static, Result<Self::Response, BoxError>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
-        self.router.nodes.poll_ready(cx)
+        match self.router.nodes.poll_ready(cx) {
+            Poll::Pending => {
+                let timer = self
+                    .waiting
+                    .get_or_insert_with(|| Box::pin(sleep(self.route_timeout)));
+                std::task::ready!(timer.as_mut().poll(cx));
+                self.waiting = None;
+                Poll::Ready(Err(RouteTimeout.into()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.waiting = None;
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+        }
     }
 
     fn call(&mut self, req: R) -> Self::Future {
@@ -71,39 +110,78 @@ where
         let request = req.into_request();
         let mut router = self.router.clone();
         let initial = router.candidates(route);
+        let deadline = self.waiting.take().map_or_else(
+            || Instant::now() + self.route_timeout,
+            |timer| timer.deadline(),
+        );
 
-        Box::pin(async move {
-            let mut selected = initial?;
-            let response = loop {
-                let Some(services) = selected else {
-                    router.nodes.changed().await.ok_or(Error::RouteUnknown)?;
-                    selected = router.candidates(route)?;
-                    continue;
+        let dispatch = async move {
+            let mut selected = initial;
+            let mut changes = Vec::<Pin<Box<OwnedNotified>>>::new();
+            let mut subscribed = false;
+            loop {
+                let services = match selected {
+                    Ok(Some(services)) => Some(services),
+                    Ok(None) => {
+                        router.nodes.changed().await.ok_or(Error::RouteUnknown)?;
+                        selected = router.candidates(route);
+                        subscribed = false;
+                        changes.clear();
+                        continue;
+                    }
+                    Err(Error::RouteNotAvailable) if !subscribed || !changes.is_empty() => None,
+                    Err(error) => return Err(BoxError::from(error)),
                 };
 
-                let mut p2c = P2cBalance::new(ServiceList::new(services));
-                let ready = poll_fn(|cx| match p2c.poll_ready(cx) {
-                    // Tower evicts failed endpoints. A fixed list cannot replenish itself.
-                    Poll::Pending if p2c.is_empty() => {
-                        Poll::Ready(Err(Error::RouteNotAvailable.into()))
-                    }
-                    result => result,
-                });
-
-                // Re-route only while waiting, never after dispatch.
                 tokio::select! {
                     biased;
-                    Some(()) = router.nodes.changed() => selected = router.candidates(route)?,
-                    result = ready => {
-                        result?;
-                        break p2c.call(request);
-                    }
+                    Some(()) = router.nodes.changed() => {}
+                    _ = async { select_all(&mut changes).await }, if !changes.is_empty() => {}
+                    ready = ready_balance(services) => return Ok(ready?.call(request)),
+                    // On the fast path no subscriptions or extra snapshots are needed.
+                    _ = std::future::ready(()), if !subscribed => {}
                 }
-            };
-            drop(router);
+
+                // Subscribe before reading the ranges again, including when a
+                // request first encounters backpressure.
+                changes.clear();
+                if let Some(nodes) = router.nodes.snapshot()? {
+                    changes.extend(nodes.iter().filter_map(Routed::route_changed).map(Box::pin));
+                }
+                subscribed = true;
+                selected = router.candidates(route);
+            }
+        };
+
+        Box::pin(async move {
+            let response = timeout_at(deadline, dispatch)
+                .await
+                .map_err(|_| RouteTimeout)??;
             response.await
         })
     }
+}
+
+async fn ready_balance<S, R>(
+    services: Option<Vec<S>>,
+) -> Result<P2cBalance<ServiceList<Vec<S>>, R>, BoxError>
+where
+    S: Service<R, Error: Into<BoxError>> + Load,
+    S::Metric: Debug,
+{
+    let Some(services) = services else {
+        // A known block is still syncing. Only a registry or discovery update
+        // can make it routable.
+        return pending().await;
+    };
+    let mut p2c = P2cBalance::new(ServiceList::new(services));
+    poll_fn(|cx| match p2c.poll_ready(cx) {
+        // Tower evicts failed endpoints. A fixed list cannot replenish itself.
+        Poll::Pending if p2c.is_empty() => Poll::Ready(Err(Error::RouteNotAvailable.into())),
+        result => result,
+    })
+    .await?;
+    Ok(p2c)
 }
 
 #[cfg(test)]
@@ -122,6 +200,48 @@ mod tests {
     use tower::ServiceExt;
     use tower::discover::Change;
     use tower::retry::{Retry, budget::TpsBudget};
+
+    #[tokio::test(start_paused = true)]
+    async fn route_deadline_covers_discovery_and_capacity_without_retrying() {
+        let (tx, rx) = mpsc::channel(1);
+        let pool = Balance::from_discovery(ReceiverStream::new(rx).map(Ok::<_, BoxError>))
+            .with_route_timeout(Duration::from_secs(3));
+        let policy = RetryPolicy::new(TpsBudget::default(), 1, Duration::from_secs(1));
+        let mut client = Retry::new(policy, pool);
+        let start = tokio::time::Instant::now();
+
+        let (result, ()) = tokio::join!(
+            (&mut client).oneshot(GetMasterchainInfo::default()),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(Change::Insert(1, busy_node())).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(Change::Insert(1, busy_node())).await.unwrap();
+            }
+        );
+        let elapsed = start.elapsed();
+        let (_, seqno) = watch::channel(21);
+        tx.send(Change::Insert(1, ready_node("recovered", seqno)))
+            .await
+            .unwrap();
+        let response = (&mut client).oneshot(GetMasterchainInfo::default()).await;
+
+        assert!(result.unwrap_err().is::<RouteTimeout>());
+        assert_eq!(elapsed, Duration::from_secs(3));
+        assert_eq!(response.unwrap(), "recovered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_discovery_expires_even_before_call() {
+        let discover = stream::pending::<Result<Change<i32, MockNode>, BoxError>>();
+        let pool = Balance::from_discovery(discover).with_route_timeout(Duration::from_secs(2));
+        let start = tokio::time::Instant::now();
+
+        let result = pool.oneshot(GetMasterchainInfo::default()).await;
+
+        assert!(result.unwrap_err().is::<RouteTimeout>());
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
 
     #[tokio::test]
     async fn readiness_does_not_depend_on_request_capacity() {

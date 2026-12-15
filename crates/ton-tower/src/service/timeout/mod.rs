@@ -10,6 +10,11 @@ use tower::load::Load;
 use tower::timeout::error::Elapsed;
 use tower::{BoxError, Layer, Service};
 
+/// No request was dispatched before the route deadline.
+#[derive(Debug, thiserror::Error)]
+#[error("timed out waiting for an available route")]
+pub struct RouteTimeout;
+
 pub struct TimeoutLayer {
     default_timeout: Duration,
 }

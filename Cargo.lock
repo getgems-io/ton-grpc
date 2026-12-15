@@ -3684,6 +3684,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ton-client-load"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "rustix",
+ "tokio",
+ "ton-client",
+ "ton-config",
+ "ton-tower",
+ "tower",
+]
+
+[[package]]
 name = "ton-config"
 version = "0.2.1"
 dependencies = [

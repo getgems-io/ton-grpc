@@ -77,8 +77,18 @@ struct AppArgs {
 
     #[clap(flatten)]
     ton_config_args: TonConfigArgs,
+    /// Total after initial readiness, including retries and backoff.
     #[clap(long, value_parser = parse_duration, default_value = "10s")]
     ton_timeout: Duration,
+    /// Time allowed for one connection attempt.
+    #[clap(long, value_parser = parse_duration, default_value = "5s")]
+    ton_connect_timeout: Duration,
+    /// Time to discover a node, sync the block and acquire capacity per attempt.
+    #[clap(long, value_parser = parse_duration, default_value = "10s")]
+    ton_route_timeout: Duration,
+    /// Time allowed for one dispatched node request.
+    #[clap(long, value_parser = parse_duration, default_value = "5s")]
+    ton_request_timeout: Duration,
     #[clap(long, value_parser = parse_duration, default_value = "10s")]
     retry_budget_ttl: Duration,
     #[clap(long, default_value_t = 1)]
@@ -138,6 +148,9 @@ where
 
     let mut client = TonClientBuilder::<F>::with_factory_and_source(factory, config_source)
         .set_timeout(args.ton_timeout)
+        .set_connect_timeout(args.ton_connect_timeout)
+        .set_route_timeout(args.ton_route_timeout)
+        .set_request_timeout(args.ton_request_timeout)
         .set_retry_budget_ttl(args.retry_budget_ttl)
         .set_retry_min_per_sec(args.retry_min_rps)
         .set_retry_percent(args.retry_withdraw_percent)

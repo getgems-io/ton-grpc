@@ -1,0 +1,10 @@
+$schema: '../../.moon/cache/schemas/project.json'
+
+layer: 'tool'
+
+tasks:
+  load:
+    command: 'cargo run --release --offline'
+    options:
+      cache: false
+      runInCI: false

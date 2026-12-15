@@ -1,0 +1,15 @@
+[package]
+name = "ton-client-load"
+version = "0.0.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+rustix = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+ton-client = { path = "../ton-client" }
+ton-config = { path = "../ton-config" }
+ton-tower = { path = "../ton-tower" }
+tower = { version = "0.5.3", features = ["full"] }

@@ -20,6 +20,10 @@ pub struct RoutedClient<S> {
 }
 
 impl<S> Routed for RoutedClient<S> {
+    fn route_changed(&self) -> Option<tokio::sync::futures::OwnedNotified> {
+        Some(self.registry.changed())
+    }
+
     fn contains(&self, chain: &ChainId, criteria: &BlockCriteria) -> bool {
         self.registry.contains(chain, criteria, false)
     }
@@ -171,11 +175,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Router;
+    use crate::pool::Balance;
     use crate::route::tests::header;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Wake, Waker};
     use ton_tower::response::MasterchainInfo;
     use tower::ServiceExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn syncing_block_wakes_all_waiters_without_a_retry_or_a_self_wake() {
+        let node = syncing_node().await;
+        let pool = Balance::new(Router::new([node.clone()]));
+        let request = || pool.clone().oneshot(GetBlockHeader { id: header(2).id });
+        let mut first = std::pin::pin!(request());
+        let mut second = std::pin::pin!(request());
+        let flags = [Arc::new(WakeFlag::default()), Arc::new(WakeFlag::default())];
+        let [one, two] = flags.clone().map(Waker::from);
+
+        let pending = first.as_mut().poll(&mut Context::from_waker(&one));
+        let also_pending = second.as_mut().poll(&mut Context::from_waker(&two));
+        node.registry.upsert_right(&header(1));
+        node.registry.upsert_right_end(&header(2).id);
+        let self_woke = flags.iter().any(|flag| flag.0.load(Ordering::Relaxed));
+        node.registry.upsert_right(&header(2));
+        let notified = flags.iter().all(|flag| flag.0.load(Ordering::Relaxed));
+
+        assert!(pending.is_pending() && also_pending.is_pending());
+        assert!(!self_woke && notified);
+        assert!(first.await.is_ok());
+        assert!(second.await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registry_update_before_first_poll_is_observed() {
+        let node = syncing_node().await;
+        let mut pool = Balance::new(Router::new([node.clone()]));
+        let waiting = pool.call(GetBlockHeader { id: header(2).id });
+
+        node.registry.upsert_right(&header(2));
+        let result = futures::poll!(waiting);
+
+        assert!(matches!(result, Poll::Ready(Ok(_))));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn clones_wait_for_the_first_block_without_self_waking() {
@@ -195,6 +237,22 @@ mod tests {
         assert!(!self_woke);
         assert!(ready && notified);
         assert_eq!(info.last, header(1).id);
+    }
+
+    async fn syncing_node() -> RoutedClient<Stub> {
+        let mut node = RoutedClient::new("test".into(), Stub);
+        ServiceExt::<Sync>::ready(&mut node).await.unwrap();
+        node.registry.upsert_left(&header(1));
+        node.registry.upsert_right_end(&header(2).id);
+        node
+    }
+
+    impl Load for Stub {
+        type Metric = usize;
+
+        fn load(&self) -> usize {
+            0
+        }
     }
 
     #[derive(Default)]

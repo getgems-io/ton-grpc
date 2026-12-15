@@ -37,6 +37,11 @@ pub enum BlockCriteria {
 }
 
 pub trait Routed {
+    /// Subscribe before reading the block ranges so concurrent updates are observed.
+    fn route_changed(&self) -> Option<tokio::sync::futures::OwnedNotified> {
+        None
+    }
+
     fn contains(&self, chain: &i32, criteria: &BlockCriteria) -> bool;
     fn contains_not_available(&self, chain: &i32, criteria: &BlockCriteria) -> bool;
     fn last_seqno(&self) -> Option<i32>;

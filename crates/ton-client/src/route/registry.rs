@@ -3,6 +3,8 @@ use crate::route::shard_bounds::ShardBounds;
 use crate::route::shard_prefix::ShardPrefix;
 use crate::route::{ChainId, Seqno, ShardId};
 use dashmap::{DashMap, DashSet};
+use std::sync::Arc;
+use tokio::sync::Notify;
 use ton_tower::response::{BlockHeader, BlockIdExt};
 
 type ShardRegistry = DashMap<ChainId, DashSet<ShardId>>;
@@ -10,11 +12,16 @@ type ShardBoundsRegistry = DashMap<ShardId, ShardBounds>;
 
 #[derive(Default)]
 pub struct Registry {
+    updates: Arc<Notify>,
     shard_registry: ShardRegistry,
     shard_bounds_registry: ShardBoundsRegistry,
 }
 
 impl Registry {
+    pub fn changed(&self) -> tokio::sync::futures::OwnedNotified {
+        self.updates.clone().notified_owned()
+    }
+
     pub fn right_next(&self, shard_id: ShardId) -> Option<Seqno> {
         self.shard_bounds_registry
             .get(&shard_id)
@@ -39,12 +46,14 @@ impl Registry {
             "left block"
         );
 
-        self.shard_bounds_registry
+        let previous = self
+            .shard_bounds_registry
             .entry(shard_id)
-            .and_modify(|b| {
-                b.left_replace(header.clone());
-            })
-            .or_insert_with(|| ShardBounds::from_left(header.clone()));
+            .or_default()
+            .left_replace(header.clone());
+        if previous.as_ref() != Some(header) {
+            self.updates.notify_waiters();
+        }
     }
 
     pub fn upsert_right(&self, header: &BlockHeader) {
@@ -59,12 +68,14 @@ impl Registry {
             "right block"
         );
 
-        self.shard_bounds_registry
+        let previous = self
+            .shard_bounds_registry
             .entry(shard_id)
-            .and_modify(|b| {
-                b.right_replace(header.clone());
-            })
-            .or_insert_with(|| ShardBounds::from_right(header.clone()));
+            .or_default()
+            .right_replace(header.clone());
+        if previous.as_ref() != Some(header) {
+            self.updates.notify_waiters();
+        }
     }
 
     pub fn upsert_right_end(&self, block_id: &BlockIdExt) {
@@ -79,12 +90,14 @@ impl Registry {
             "right end block"
         );
 
-        self.shard_bounds_registry
+        let previous = self
+            .shard_bounds_registry
             .entry(shard_id)
-            .and_modify(|b| {
-                b.right_seqno_replace(block_id.seqno);
-            })
-            .or_insert_with(|| ShardBounds::from_right_seqno(block_id.seqno));
+            .or_default()
+            .right_seqno_replace(block_id.seqno);
+        if previous != Some(block_id.seqno) {
+            self.updates.notify_waiters();
+        }
     }
 
     pub fn update_shard_registry(&self, shard_id: &ShardId) {
