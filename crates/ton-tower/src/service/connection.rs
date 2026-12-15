@@ -26,7 +26,7 @@ pub struct ConnectionManager<S> {
     waiter: Option<WatchStream<State<S>>>,
     current: State<S>,
     load: Arc<Mutex<PeakEwma<TrackResponse>>>,
-    task: Arc<AbortOnDropHandle<()>>,
+    reconnect: Arc<AbortOnDropHandle<()>>,
 }
 
 impl<S> Clone for ConnectionManager<S> {
@@ -36,7 +36,7 @@ impl<S> Clone for ConnectionManager<S> {
             waiter: None,
             current: State::Connecting,
             load: self.load.clone(),
-            task: self.task.clone(),
+            reconnect: self.reconnect.clone(),
         }
     }
 }
@@ -60,8 +60,19 @@ impl<S: Clone + Send + Sync + 'static> ConnectionManager<S> {
             waiter: None,
             current: State::Connecting,
             load: Arc::new(Mutex::new(load)),
-            task: Arc::new(reconnect.spawn_cancellable()),
+            reconnect: Arc::new(reconnect.spawn_cancellable()),
         }
+    }
+
+    // Subscribe from the version read by borrow_and_update, including changes
+    // that happened between reading the state and registering the waker.
+    fn poll_change(&mut self, cx: &mut Context<'_>) -> Poll<Option<State<S>>> {
+        let waiter = self
+            .waiter
+            .get_or_insert_with(|| WatchStream::from_changes(self.rx.clone()));
+        let change = ready!(waiter.poll_next_unpin(cx));
+        self.waiter = None;
+        Poll::Ready(change)
     }
 
     /// Observe failures before the node has enough routing data to serve
@@ -76,12 +87,8 @@ impl<S: Clone + Send + Sync + 'static> ConnectionManager<S> {
                 }),
                 _ => None,
             };
-            let waiter = self
-                .waiter
-                .get_or_insert_with(|| WatchStream::from_changes(self.rx.clone()));
-            match waiter.poll_next_unpin(cx) {
-                Poll::Ready(Some(_)) => self.waiter = None,
-                Poll::Ready(None) | Poll::Pending => return error,
+            if !matches!(self.poll_change(cx), Poll::Ready(Some(_))) {
+                return error;
             }
         }
     }
@@ -101,7 +108,7 @@ where
             if matches!(self.current, State::Connecting) {
                 self.current = self.rx.borrow_and_update().clone();
                 if let State::Failed(_, Some(signal)) = &self.current
-                    && signal.borrow().is_some()
+                    && signal.is_requested()
                 {
                     self.current = State::Connecting;
                 }
@@ -114,14 +121,14 @@ where
                     self.waiter = None;
                     return Poll::Ready(Ok(()));
                 }
-                State::Connected(service, reconnect) if reconnect.borrow().is_none() => {
+                State::Connected(service, reconnect) if !reconnect.is_requested() => {
                     match service.poll_ready(cx) {
                         Poll::Ready(Ok(())) => {
                             self.waiter = None;
                             return Poll::Ready(Ok(()));
                         }
                         Poll::Ready(Err(error)) => {
-                            let _ = reconnect.send(Some(Arc::new(error.into())));
+                            reconnect.request(Arc::new(error.into()));
                         }
                         Poll::Pending => {}
                     }
@@ -131,14 +138,10 @@ where
 
             // Also listen for replacement while the transport itself is
             // pending. Another clone may have detected a disconnect.
-            let waiter = self
-                .waiter
-                .get_or_insert_with(|| WatchStream::from_changes(self.rx.clone()));
-            if ready!(waiter.poll_next_unpin(cx)).is_none() {
+            if ready!(self.poll_change(cx)).is_none() {
                 return Poll::Ready(Err(anyhow::anyhow!("connection manager stopped")));
             }
             self.current = State::Connecting;
-            self.waiter = None;
         }
     }
 
@@ -151,7 +154,7 @@ where
                 State::Failed(source, signal) => {
                     let retryable = signal.is_some();
                     if let Some(signal) = signal {
-                        let _ = signal.send(Some(source.clone()));
+                        signal.request(source.clone());
                     }
                     let message = format!("connection failed: {source}");
                     return Err(
@@ -204,7 +207,7 @@ mod tests {
     use super::*;
     use futures::{FutureExt, stream::FuturesUnordered};
     use std::convert::Infallible;
-    use std::future::{Ready, ready};
+    use std::future::{Ready, poll_fn, ready};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::oneshot;
     use tower::{ServiceExt, limit::ConcurrencyLimit, service_fn};
@@ -427,23 +430,29 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_broken_transport_reports_its_cause_while_reconnect_is_rate_limited() {
+        let backoff = Duration::from_secs(60);
+        let mut connections = [Transport::disconnected(), Transport::default()].into_iter();
         let factory = tower::ServiceBuilder::new()
-            .rate_limit(1, Duration::from_secs(60))
-            .service(service_fn({
-                let mut connections = [Transport::disconnected(), Transport::default()].into_iter();
-                move |()| ready(Ok::<_, Infallible>(connections.next().unwrap()))
+            .rate_limit(1, backoff)
+            .service(service_fn(move |()| {
+                ready(Ok::<_, Infallible>(connections.next().unwrap()))
             }));
         let client = manager(factory);
+        let mut observer = client.clone();
         let start = tokio::time::Instant::now();
 
         let failed = client.clone().oneshot(1).await;
         let elapsed = start.elapsed();
-        tokio::time::advance(Duration::from_secs(60)).await;
-        tokio::task::yield_now().await;
+        poll_fn(|cx| match observer.poll_connection_error(cx) {
+            Some(_) => Poll::Pending,
+            None => Poll::Ready(()),
+        })
+        .await;
         let recovered = client.oneshot(2).await;
 
         assert_eq!(failed.unwrap_err().root_cause().to_string(), "disconnected");
         assert_eq!(elapsed, Duration::ZERO);
+        assert_eq!(start.elapsed(), backoff);
         assert_eq!(recovered.unwrap(), 2);
     }
 

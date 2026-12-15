@@ -17,21 +17,27 @@ use ton_tower::service::{
 use tower::{
     Service, ServiceBuilder,
     discover::Change,
-    limit::{ConcurrencyLimit, ConcurrencyLimitLayer},
+    limit::ConcurrencyLimit,
     retry::{Retry, RetryLayer, budget::TpsBudget},
     util::Either,
 };
 use url::Url;
 
-type NodeConnection<F> = ConnectionManager<<F as Service<TonConfig>>::Response>;
+type NodeService<S> =
+    ConcurrencyMetric<ConcurrencyLimit<ErrorService<Timeout<ConnectionManager<S>>>>>;
 
-type PoolNode<F> =
-    RoutedClient<ConcurrencyMetric<ConcurrencyLimit<ErrorService<Timeout<NodeConnection<F>>>>>>;
+type PoolNode<F> = RoutedClient<NodeService<<F as Service<TonConfig>>::Response>>;
 
 type PoolBalance<F> = Balance<PoolNode<F>>;
 
 pub type PoolTransport<F> =
     ErrorService<Timeout<Either<Retry<RetryPolicy, PoolBalance<F>>, PoolBalance<F>>>>;
+
+fn node_service<S>(connection: ConnectionManager<S>, id: String, limit: usize) -> NodeService<S> {
+    let timed = Timeout::new(connection, Duration::from_secs(5));
+    let limited = ConcurrencyLimit::new(ErrorService::new(timed), limit);
+    ConcurrencyMetric::new(limited, id)
+}
 
 #[derive(Debug)]
 pub enum ConfigSource {
@@ -175,17 +181,12 @@ impl<F> TonClientBuilder<F> {
                 let limited = ServiceBuilder::new()
                     .rate_limit(1, Duration::from_secs(60))
                     .service(factory.clone());
-                let client =
+                let connection =
                     ConnectionManager::new(limited, config, self.ewma_default_rtt, self.ewma_decay);
-                let svc = ServiceBuilder::new()
-                    .layer_fn(|svc| RoutedClient::new(id.to_string(), svc))
-                    .layer_fn(|svc| ConcurrencyMetric::new(svc, id.to_string()))
-                    .layer(ConcurrencyLimitLayer::new(256))
-                    .layer(ErrorLayer)
-                    .layer(TimeoutLayer::new(Duration::from_secs(5)))
-                    .service(client.clone());
+                let service = node_service(connection.clone(), id.to_string(), 256);
+                let node = RoutedClient::new(id.to_string(), service);
 
-                Change::Insert(id, (svc, client))
+                Change::Insert(id, (node, connection))
             }
             Change::Remove(id) => Change::Remove(id),
         });
@@ -393,8 +394,7 @@ mod tests {
     }
 
     type Transport = BoxCloneSyncService<Sync, Duration, Infallible>;
-    type Node =
-        ConcurrencyMetric<ConcurrencyLimit<ErrorService<Timeout<ConnectionManager<Transport>>>>>;
+    type Node = NodeService<Transport>;
 
     impl Routed for Node {
         fn contains(&self, _: &i32, _: &BlockCriteria) -> bool {
@@ -436,9 +436,8 @@ mod tests {
             + 'static,
     {
         let defaults = TonClientBuilder::<()>::default();
-        let client =
+        let connection =
             ConnectionManager::new(factory, (), defaults.ewma_default_rtt, defaults.ewma_decay);
-        let client = ErrorService::new(Timeout::new(client, Duration::from_secs(5)));
-        ConcurrencyMetric::new(ConcurrencyLimit::new(client, limit), id)
+        node_service(connection, id, limit)
     }
 }

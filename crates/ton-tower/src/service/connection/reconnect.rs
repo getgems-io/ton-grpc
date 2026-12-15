@@ -3,10 +3,21 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tower::Service;
 
-type ReconnectSignal = watch::Sender<Option<Arc<anyhow::Error>>>;
-
 /// Each generation has its own reconnect signal. A stale clone cannot
 /// invalidate a newer connection.
+#[derive(Clone)]
+pub(super) struct ReconnectSignal(watch::Sender<Option<Arc<anyhow::Error>>>);
+
+impl ReconnectSignal {
+    pub(super) fn is_requested(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    pub(super) fn request(&self, cause: Arc<anyhow::Error>) {
+        let _ = self.0.send(Some(cause));
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum State<S> {
     Connecting,
@@ -62,7 +73,8 @@ where
                 return;
             }
             self.tx.send_replace(State::Connecting);
-            let (reconnect, mut reason) = watch::channel(None);
+            let (tx, mut reason) = watch::channel(None);
+            let reconnect = ReconnectSignal(tx);
             let state = match self.factory.call(self.target.clone()).await {
                 Ok(service) => State::Connected(service, reconnect),
                 Err(error) => State::Failed(Arc::new(error.into()), Some(reconnect)),
@@ -98,13 +110,15 @@ mod tests {
         };
         let error = Arc::new(anyhow::anyhow!("disconnected"));
 
-        signal.send(Some(error.clone())).unwrap();
-        signal.send(Some(error.clone())).unwrap();
+        signal.request(error.clone());
+        signal.request(error.clone());
         let reconnected = futures::poll!(task.as_mut());
-        let stale = signal.send(Some(error));
+        signal.request(error);
+        let after_stale_report = futures::poll!(task.as_mut());
 
-        assert!(initial.is_pending() && reconnected.is_pending());
-        assert!(stale.is_err());
+        assert!(initial.is_pending());
+        assert!(reconnected.is_pending());
+        assert!(after_stale_report.is_pending());
         assert!(matches!(&*state.borrow(), State::Connected(2, _)));
     }
 }
