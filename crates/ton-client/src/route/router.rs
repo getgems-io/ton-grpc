@@ -1,11 +1,29 @@
 use crate::pool::Nodes;
-use crate::route::{Error, Route, Routed, choose};
+use crate::route::{Error, Route, Routed, select};
 use std::sync::Arc;
 
 /// Selects nodes synchronously from one snapshot of their current block ranges.
 #[derive(Clone)]
 pub struct Router<S> {
     pub(crate) nodes: Nodes<S>,
+}
+
+pub(crate) struct Candidates<S> {
+    nodes: Arc<[S]>,
+    indices: Vec<usize>,
+}
+
+impl<S: Clone> Candidates<S> {
+    /// Sample without replacement, cloning only nodes we probe for readiness.
+    pub(crate) fn draw(&mut self) -> Option<S> {
+        if self.indices.is_empty() {
+            return None;
+        }
+        let index = self
+            .indices
+            .swap_remove(fastrand::usize(..self.indices.len()));
+        Some(self.nodes[index].clone())
+    }
 }
 
 impl<S> Router<S> {
@@ -20,25 +38,29 @@ impl<S: Routed + Clone> Router<S> {
     /// Unknown blocks fall back to the latest nodes. Known blocks that are
     /// still syncing return [`Error::RouteNotAvailable`] so callers can retry.
     pub fn route(&self, route: Route) -> Result<Vec<S>, Error> {
-        self.candidates(route)?.ok_or(Error::RouteUnknown)
+        let Candidates { nodes, indices } = self.candidates(route)?.ok_or(Error::RouteUnknown)?;
+        Ok(indices
+            .into_iter()
+            .map(|index| nodes[index].clone())
+            .collect())
     }
 
-    pub(crate) fn candidates(&self, route: Route) -> Result<Option<Vec<S>>, Error> {
+    pub(crate) fn candidates(&self, route: Route) -> Result<Option<Candidates<S>>, Error> {
         let Some(nodes) = self.nodes.snapshot()? else {
             return Ok(None);
         };
-        match choose(&route, nodes.iter()) {
+        let indices = match select(&route, nodes.iter().enumerate()) {
             Err(Error::RouteUnknown) => {
                 metrics::counter!("ton_router_miss_count").increment(1);
-                choose(&Route::Latest, nodes.iter())
+                select(&Route::Latest, nodes.iter().enumerate())
             }
             Err(Error::RouteNotAvailable) => {
                 metrics::counter!("ton_router_delayed_count").increment(1);
                 Err(Error::RouteNotAvailable)
             }
             other => other,
-        }
-        .map(Some)
+        }?;
+        Ok(Some(Candidates { nodes, indices }))
     }
 }
 

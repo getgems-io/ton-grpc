@@ -77,8 +77,14 @@ impl Stream for LiteServerDiscoverHandle {
 }
 
 type SharedError = Arc<dyn std::error::Error + Send + Sync>;
-type Snapshot<S> = Result<Arc<[S]>, SharedError>;
 type Initializer<S> = fn(&mut S, &mut Context<'_>) -> Result<Poll<()>, SharedError>;
+
+#[derive(Clone)]
+struct Snapshot<S> {
+    // After startup, all clones wait for pool recovery inside the timed call.
+    initialized: bool,
+    nodes: Result<Arc<[S]>, SharedError>,
+}
 
 #[derive(Clone)]
 pub(crate) enum Nodes<S> {
@@ -135,8 +141,8 @@ impl<S> Clone for DiscoveredNodes<S> {
 }
 
 impl<S> DiscoveredNodes<S> {
-    fn snapshot(&self) -> Snapshot<S> {
-        self.rx.borrow().clone()
+    fn snapshot(&self) -> Result<Arc<[S]>, SharedError> {
+        self.rx.borrow().nodes.clone()
     }
 }
 
@@ -156,7 +162,10 @@ impl<S: Clone + Send + Sync + 'static> DiscoveredNodes<S> {
     where
         D: Discover<Service: Send, Error: Into<BoxError>, Key: Hash + Send> + Send + 'static,
     {
-        let (tx, rx) = watch::channel(Ok(Arc::from([])));
+        let (tx, rx) = watch::channel(Snapshot {
+            initialized: false,
+            nodes: Ok(Arc::from([])),
+        });
         let handle = LiteServerDiscoverActor {
             discover,
             tx,
@@ -174,11 +183,13 @@ impl<S: Clone + Send + Sync + 'static> DiscoveredNodes<S> {
 
     pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
         loop {
-            let nodes = self.rx.borrow_and_update().clone()?;
-            if !nodes.is_empty() {
+            let snapshot = self.rx.borrow_and_update();
+            snapshot.nodes.as_ref().map_err(Arc::clone)?;
+            if snapshot.initialized {
                 self.waiter = None;
                 return Poll::Ready(Ok(()));
             }
+            drop(snapshot);
             let waiter = self
                 .waiter
                 .get_or_insert_with(|| WatchStream::from_changes(self.rx.clone()));
@@ -189,8 +200,8 @@ impl<S: Clone + Send + Sync + 'static> DiscoveredNodes<S> {
     }
 
     #[cfg(test)]
-    fn changes(&self) -> WatchStream<Snapshot<S>> {
-        WatchStream::from_changes(self.rx.clone())
+    fn changes(&self) -> impl Stream<Item = Result<Arc<[S]>, SharedError>> + use<S> {
+        WatchStream::from_changes(self.rx.clone()).map(|snapshot| snapshot.nodes)
     }
 }
 
@@ -214,6 +225,11 @@ where
         let mut pending = HashMap::new();
         let mut ready = HashMap::new();
         let mut closed = false;
+        let mut initialized = false;
+        let mut publish = |nodes: Result<Arc<[S]>, SharedError>| {
+            initialized |= nodes.as_ref().is_ok_and(|nodes| !nodes.is_empty());
+            let _ = self.tx.send(Snapshot { initialized, nodes });
+        };
 
         poll_fn(|cx| {
             // Apply all immediately available changes before publishing a replacement pool.
@@ -229,7 +245,7 @@ where
                         changed |= ready.remove(&key).is_some();
                     }
                     Poll::Ready(Some(Err(error))) => {
-                        let _ = self.tx.send(Err(Arc::from(error.into())));
+                        publish(Err(Arc::from(error.into())));
                         return Poll::Ready(());
                     }
                     Poll::Ready(None) => closed = true,
@@ -260,9 +276,9 @@ where
                 && !initializing
                 && let Some(error) = last_error
             {
-                let _ = self.tx.send(Err(error));
-            } else if changed || self.tx.borrow().is_err() {
-                let _ = self.tx.send(Ok(ready.values().cloned().collect()));
+                publish(Err(error));
+            } else if changed || self.tx.borrow().nodes.is_err() {
+                publish(Ok(ready.values().cloned().collect()));
             }
             if closed && pending.is_empty() {
                 Poll::Ready(())

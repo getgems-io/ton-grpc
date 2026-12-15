@@ -33,8 +33,13 @@ type PoolBalance<F> = Balance<PoolNode<F>>;
 pub type PoolTransport<F> =
     ErrorService<Timeout<Either<Retry<RetryPolicy, PoolBalance<F>>, PoolBalance<F>>>>;
 
-fn node_service<S>(connection: ConnectionManager<S>, id: String, limit: usize) -> NodeService<S> {
-    let timed = Timeout::new(connection, Duration::from_secs(5));
+fn node_service<S>(
+    connection: ConnectionManager<S>,
+    id: String,
+    limit: usize,
+    request_timeout: Duration,
+) -> NodeService<S> {
+    let timed = Timeout::new(connection, request_timeout);
     let limited = ConcurrencyLimit::new(ErrorService::new(timed), limit);
     ConcurrencyMetric::new(limited, id)
 }
@@ -50,6 +55,9 @@ pub struct TonClientBuilder<F> {
     factory: F,
     config_source: ConfigSource,
     timeout: Duration,
+    ready_timeout: Duration,
+    connect_timeout: Duration,
+    request_timeout: Duration,
     ewma_default_rtt: Duration,
     ewma_decay: Duration,
     retry_enabled: bool,
@@ -95,6 +103,9 @@ impl<F> TonClientBuilder<F> {
             factory,
             config_source,
             timeout: Duration::from_secs(10),
+            ready_timeout: crate::pool::DEFAULT_READY_TIMEOUT,
+            connect_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(3),
             ewma_default_rtt: Duration::from_millis(70),
             ewma_decay: Duration::from_secs(10),
             retry_enabled: true,
@@ -146,6 +157,26 @@ impl<F> TonClientBuilder<F> {
         self
     }
 
+    /// Time to discover and initialize the first routable node (default 10s).
+    pub fn set_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.ready_timeout = timeout;
+        self
+    }
+
+    /// One factory call, excluding reconnect rate limiting (default 5s).
+    pub fn set_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// One node call after dispatch, including discovery probes (default 3s).
+    pub fn set_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Overall call after initial readiness, including routing, queueing, retries
+    /// and backoff (default 10s). The first node has a separate readiness limit.
     pub fn set_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -180,10 +211,20 @@ impl<F> TonClientBuilder<F> {
             Change::Insert(id, config) => {
                 let limited = ServiceBuilder::new()
                     .rate_limit(1, Duration::from_secs(60))
+                    .map_future(move |future: F::Future| async move {
+                        tokio::time::timeout(self.connect_timeout, future)
+                            .await?
+                            .map_err(anyhow::Error::from)
+                    })
                     .service(factory.clone());
                 let connection =
                     ConnectionManager::new(limited, config, self.ewma_default_rtt, self.ewma_decay);
-                let service = node_service(connection.clone(), id.to_string(), 256);
+                let service = node_service(
+                    connection.clone(),
+                    id.to_string(),
+                    256,
+                    self.request_timeout,
+                );
                 let node = RoutedClient::new(id.to_string(), service);
 
                 Change::Insert(id, (node, connection))
@@ -219,7 +260,7 @@ impl<F> TonClientBuilder<F> {
                     self.retry_max_delay,
                 ))
             }))
-            .service(Balance::from_nodes(nodes));
+            .service(Balance::from_nodes(nodes).with_ready_timeout(self.ready_timeout));
 
         Ok(svc)
     }
@@ -250,11 +291,115 @@ mod tests {
     use std::convert::Infallible;
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
+    use ton_liteserver_client::adapter::LiteServerAdapter;
     use ton_tower::request::Sync;
     use tower::{ServiceExt, service_fn, util::BoxCloneSyncService};
 
     const FAST: Duration = Duration::from_millis(100);
     const SLOW: Duration = Duration::from_millis(250);
+
+    #[tokio::test(start_paused = true)]
+    async fn cloned_client_uses_the_configured_readiness_timeout() {
+        let limit = Duration::from_secs(30);
+        let client = stalled_client_builder()
+            .set_connect_timeout(Duration::from_secs(60))
+            .set_ready_timeout(limit)
+            .set_timeout(FAST)
+            .build()
+            .unwrap();
+        let start = tokio::time::Instant::now();
+
+        let result = client.clone().wait_ready().await;
+
+        assert!(result.is_err());
+        assert_eq!(start.elapsed(), limit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_connection_times_out_during_initial_readiness() {
+        let mut client = stalled_client_builder()
+            .set_connect_timeout(FAST)
+            .build()
+            .unwrap();
+        let start = tokio::time::Instant::now();
+
+        let error = client.wait_ready().await.unwrap_err();
+
+        assert!(error.root_cause().is::<tokio::time::error::Elapsed>());
+        assert_eq!(start.elapsed(), FAST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatched_request_times_out_after_three_seconds_by_default() {
+        let service = service_fn(|_: Sync| std::future::pending());
+        let factory = service_fn(move |()| ready(Ok::<_, Infallible>(Transport::new(service))));
+        let node = test_node(factory, 1, "stalled".into());
+        let start = tokio::time::Instant::now();
+
+        let result = node.oneshot(Sync::default()).await;
+
+        assert!(result.is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_time_and_retries_share_the_default_ten_second_timeout() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::default());
+        let calls = attempts.clone();
+        let service = Transport::new(service_fn(move |_: Sync| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            std::future::pending()
+        }));
+        let factory = service_fn(move |()| ready(Ok::<_, Infallible>(service.clone())));
+        let node = test_node(factory, 1, "stalled".into());
+        let mut blocker = node.clone();
+        blocker.ready().await.unwrap();
+        let pool = Balance::new(Router::new([node]));
+        let defaults = TonClientBuilder::<()>::default();
+        let policy = RetryPolicy::new(
+            TpsBudget::default(),
+            defaults.retry_first_delay.as_millis() as u64,
+            defaults.retry_max_delay,
+        );
+        let client = Timeout::new(Retry::new(policy, pool), defaults.timeout);
+        let start = tokio::time::Instant::now();
+
+        let (result, ()) = tokio::join!(biased; client.oneshot(Sync::default()), async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(blocker);
+        });
+
+        assert!(result.unwrap_err().is::<tower::timeout::error::Elapsed>());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_timeout_releases_capacity_and_does_not_include_queue_time() {
+        let responses = std::sync::Arc::new(std::sync::Mutex::new([SLOW, FAST].into_iter()));
+        let service = service_fn(move |_: Sync| {
+            let latency = responses.lock().unwrap().next().unwrap();
+            async move {
+                tokio::time::sleep(latency).await;
+                Ok::<_, Infallible>(latency)
+            }
+        });
+        let transport = Transport::new(service);
+        let factory = service_fn(move |()| ready(Ok::<_, Infallible>(transport.clone())));
+        let connection = ConnectionManager::new(factory, (), FAST, SLOW);
+        let node = node_service(connection, "test".into(), 1, Duration::from_millis(150));
+        let pool = Balance::new(Router::new([node]));
+        let start = tokio::time::Instant::now();
+
+        let (first, second) = tokio::join!(biased; pool.clone().oneshot(Sync::default()), pool.oneshot(Sync::default()));
+
+        assert!(first.is_err());
+        assert_eq!(second.unwrap(), FAST);
+        assert_eq!(start.elapsed(), SLOW);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn p2c_prefers_the_faster_node_for_sequential_requests() {
@@ -278,6 +423,41 @@ mod tests {
         let routes = tokio::try_join!(biased; request(), request(), request()).unwrap();
 
         assert_eq!(routes, (FAST, FAST, SLOW));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_pool_drains_the_queue_as_each_node_releases_capacity() {
+        let pool = Balance::new(Router::new(warmed_nodes(1).await));
+        let client = Timeout::new(pool, TonClientBuilder::<()>::default().timeout);
+        let requests = (0..32)
+            .map(|_| client.clone().oneshot(Sync::default()))
+            .collect::<stream::FuturesUnordered<_>>();
+        let start = tokio::time::Instant::now();
+
+        let responses = requests.try_collect::<Vec<_>>().await.unwrap();
+
+        assert_eq!(responses.len(), 32);
+        assert!(responses.contains(&FAST) && responses.contains(&SLOW));
+        assert!(start.elapsed() < FAST * 32);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_pool_expires_queued_requests_and_releases_capacity() {
+        let pool = Balance::new(Router::new(warmed_nodes(1).await));
+        let client = Timeout::new(pool, Duration::from_secs(2));
+        let requests = (0..32)
+            .map(|_| client.clone().oneshot(Sync::default()))
+            .collect::<stream::FuturesUnordered<_>>();
+
+        let results = requests.collect::<Vec<_>>().await;
+        let recovered = client.oneshot(Sync::default()).await;
+
+        assert!(results.iter().any(Result::is_ok));
+        assert!(results.iter().any(Result::is_err));
+        for error in results.into_iter().filter_map(Result::err) {
+            assert!(error.is::<tower::timeout::error::Elapsed>());
+        }
+        assert!(recovered.is_ok());
     }
 
     #[tokio::test(start_paused = true)]
@@ -367,14 +547,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_ready_reports_the_initial_connection_failure_to_all_clones() {
-        use ton_config::{LiteServer, LiteServerId};
-        use ton_liteserver_client::adapter::LiteServerAdapter;
-
-        let server = LiteServer::new(
-            LiteServerId { key: "test".into() },
-            "127.0.0.1:1".parse().unwrap(),
-        );
-        let config = TonConfig::default().with_liteserver(server);
+        let config = single_server_config();
         let factory = service_fn(|_: TonConfig| {
             ready(Err::<LiteServerAdapter, _>(std::io::Error::from(
                 std::io::ErrorKind::ConnectionRefused,
@@ -391,6 +564,25 @@ mod tests {
         for result in [first, second] {
             assert!(result.unwrap_err().root_cause().is::<std::io::Error>());
         }
+    }
+
+    fn stalled_client_builder() -> TonClientBuilder<
+        impl Service<TonConfig, Response = LiteServerAdapter, Error = anyhow::Error, Future: Send>
+        + Clone,
+    > {
+        let factory = service_fn(|_: TonConfig| std::future::pending());
+        let config = single_server_config();
+        TonClientBuilder::with_factory_and_source(factory, ConfigSource::Config { config })
+    }
+
+    fn single_server_config() -> TonConfig {
+        use ton_config::{LiteServer, LiteServerId};
+
+        let server = LiteServer::new(
+            LiteServerId { key: "test".into() },
+            "127.0.0.1:1".parse().unwrap(),
+        );
+        TonConfig::default().with_liteserver(server)
     }
 
     type Transport = BoxCloneSyncService<Sync, Duration, Infallible>;
@@ -438,6 +630,6 @@ mod tests {
         let defaults = TonClientBuilder::<()>::default();
         let connection =
             ConnectionManager::new(factory, (), defaults.ewma_default_rtt, defaults.ewma_decay);
-        node_service(connection, id, limit)
+        node_service(connection, id, limit, defaults.request_timeout)
     }
 }

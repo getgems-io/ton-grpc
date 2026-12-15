@@ -3661,6 +3661,7 @@ dependencies = [
  "async-stream",
  "bitvec",
  "dashmap",
+ "fastrand",
  "futures",
  "itertools 0.15.0",
  "metrics",
@@ -3681,6 +3682,22 @@ dependencies = [
  "tracing-subscriber",
  "tracing-test",
  "url",
+]
+
+[[package]]
+name = "ton-client-load"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "rustix",
+ "testcontainers-ton",
+ "tokio",
+ "ton-client",
+ "ton-config",
+ "ton-liteserver-client",
+ "ton-tower",
+ "tonlibjson-client",
+ "tower",
 ]
 
 [[package]]

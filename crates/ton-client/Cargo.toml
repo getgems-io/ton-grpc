@@ -11,6 +11,7 @@ ton-config = { path = "../ton-config" }
 ton-tower = { path = "../ton-tower" }
 async-stream = "0.3"
 anyhow = { version = "1.0.105", features = ["backtrace"] }
+fastrand = "2.5"
 futures = "0.3"
 itertools = "0.15.0"
 tracing = "0.1"

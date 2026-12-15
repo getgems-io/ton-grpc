@@ -1,8 +1,10 @@
 use crate::route::BlockCriteria;
 use crate::route::shard_bounds::ShardBounds;
 use crate::route::shard_prefix::ShardPrefix;
-use crate::route::{ChainId, Seqno, ShardId};
+use crate::route::{ChainId, Seqno, ShardId, shard_id_of};
 use dashmap::{DashMap, DashSet};
+use std::sync::Arc;
+use tokio::sync::Notify;
 use ton_tower::response::{BlockHeader, BlockIdExt};
 
 type ShardRegistry = DashMap<ChainId, DashSet<ShardId>>;
@@ -10,11 +12,16 @@ type ShardBoundsRegistry = DashMap<ShardId, ShardBounds>;
 
 #[derive(Default)]
 pub struct Registry {
+    updates: Arc<Notify>,
     shard_registry: ShardRegistry,
     shard_bounds_registry: ShardBoundsRegistry,
 }
 
 impl Registry {
+    pub fn changed(&self) -> tokio::sync::futures::OwnedNotified {
+        self.updates.clone().notified_owned()
+    }
+
     pub fn right_next(&self, shard_id: ShardId) -> Option<Seqno> {
         self.shard_bounds_registry
             .get(&shard_id)
@@ -28,75 +35,50 @@ impl Registry {
     }
 
     pub fn upsert_left(&self, header: &BlockHeader) {
-        let shard_id = (header.id.workchain, header.id.shard);
-
-        self.update_shard_registry(&shard_id);
-
-        tracing::trace!(
-            chaid_id = header.id.workchain,
-            shard_id = header.id.shard,
-            seqno = header.id.seqno,
-            "left block"
-        );
-
-        self.shard_bounds_registry
-            .entry(shard_id)
-            .and_modify(|b| {
-                b.left_replace(header.clone());
-            })
-            .or_insert_with(|| ShardBounds::from_left(header.clone()));
+        self.update_bounds(&header.id, "left block", |bounds| {
+            bounds.left_replace(header.clone()).as_ref() != Some(header)
+        });
     }
 
     pub fn upsert_right(&self, header: &BlockHeader) {
-        let shard_id = (header.id.workchain, header.id.shard);
-
-        self.update_shard_registry(&shard_id);
-
-        tracing::trace!(
-            chaid_id = header.id.workchain,
-            shard_id = header.id.shard,
-            seqno = header.id.seqno,
-            "right block"
-        );
-
-        self.shard_bounds_registry
-            .entry(shard_id)
-            .and_modify(|b| {
-                b.right_replace(header.clone());
-            })
-            .or_insert_with(|| ShardBounds::from_right(header.clone()));
+        self.update_bounds(&header.id, "right block", |bounds| {
+            bounds.right_replace(header.clone()).as_ref() != Some(header)
+        });
     }
 
     pub fn upsert_right_end(&self, block_id: &BlockIdExt) {
-        let shard_id = (block_id.workchain, block_id.shard);
-
-        self.update_shard_registry(&shard_id);
-
-        tracing::trace!(
-            chaid_id = block_id.workchain,
-            shard_id = block_id.shard,
-            seqno = block_id.seqno,
-            "right end block"
-        );
-
-        self.shard_bounds_registry
-            .entry(shard_id)
-            .and_modify(|b| {
-                b.right_seqno_replace(block_id.seqno);
-            })
-            .or_insert_with(|| ShardBounds::from_right_seqno(block_id.seqno));
+        self.update_bounds(block_id, "right end block", |bounds| {
+            bounds.right_seqno_replace(block_id.seqno) != Some(block_id.seqno)
+        });
     }
 
-    pub fn update_shard_registry(&self, shard_id: &ShardId) {
-        let entry = self.shard_registry.entry(shard_id.0).or_default();
+    fn update_bounds(
+        &self,
+        id: &BlockIdExt,
+        event: &'static str,
+        update: impl FnOnce(&mut ShardBounds) -> bool,
+    ) {
+        let shard_id = shard_id_of(id);
+        self.update_shard_registry(shard_id);
+        tracing::trace!(
+            chain_id = id.workchain,
+            shard_id = id.shard,
+            seqno = id.seqno,
+            "{event}"
+        );
 
-        if entry.contains(shard_id) {
-            return;
+        // Release the shard guard before waking readers.
+        let changed = update(&mut self.shard_bounds_registry.entry(shard_id).or_default());
+        if changed {
+            self.updates.notify_waiters();
         }
+    }
 
-        tracing::trace!(chaid_id = shard_id.0, shard_id = shard_id.1, "new shard");
-
-        entry.insert(*shard_id);
+    fn update_shard_registry(&self, shard_id: ShardId) {
+        let shards = self.shard_registry.entry(shard_id.0).or_default();
+        if shards.insert(shard_id) {
+            tracing::trace!(chain_id = shard_id.0, shard_id = shard_id.1, "new shard");
+        }
     }
 
     pub fn contains(&self, chain: &ChainId, criteria: &BlockCriteria, not_available: bool) -> bool {

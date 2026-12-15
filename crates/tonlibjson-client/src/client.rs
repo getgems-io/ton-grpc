@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::CancellationToken;
 use ton_config::TonConfig;
 use tower::Service;
 use uuid::Uuid;
@@ -23,11 +23,31 @@ type RequestStorage = DashMap<RequestId, oneshot::Sender<Response>>;
 
 type ReadyFuture = Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send + Sync>>;
 
-pub struct TonlibjsonClient {
+#[derive(Debug)]
+struct Connection {
     sender: tonlibjson_sys::Sender,
     responses: Arc<RequestStorage>,
-    drop_guard: Arc<DropGuard>,
+    cancel: CancellationToken,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // Wake a blocked receive without polling more frequently while idle.
+        let _ = self.sender.send(r#"{"@type":"close"}"#);
+
+        // Destroy tonlib and join its native workers before process-wide OpenSSL cleanup.
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("tonlib receiver thread panicked");
+        }
+    }
+}
+
+pub struct TonlibjsonClient {
+    connection: Arc<Connection>,
     state: watch::Receiver<State>,
     ready: Option<ReadyFuture>,
 }
@@ -35,9 +55,7 @@ pub struct TonlibjsonClient {
 impl Debug for TonlibjsonClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TonlibjsonClient")
-            .field("sender", &self.sender)
-            .field("responses", &self.responses)
-            .field("drop_guard", &self.drop_guard)
+            .field("connection", &self.connection)
             .field("state", &self.state)
             .finish()
     }
@@ -46,9 +64,7 @@ impl Debug for TonlibjsonClient {
 impl Clone for TonlibjsonClient {
     fn clone(&self) -> Self {
         Self {
-            sender: self.sender.clone(),
-            responses: self.responses.clone(),
-            drop_guard: self.drop_guard.clone(),
+            connection: self.connection.clone(),
             state: self.state.clone(),
             ready: None,
         }
@@ -74,7 +90,7 @@ impl TonlibjsonClient {
         let responses_rcv = Arc::clone(&responses);
 
         let cancel_token = CancellationToken::new();
-        let child_token = cancel_token.child_token();
+        let receiver_cancel = cancel_token.clone();
 
         let ping_id = Uuid::new_v4();
         let ping = Request::with_id(ping_id, BlocksGetMasterchainInfo::default());
@@ -88,12 +104,12 @@ impl TonlibjsonClient {
             .context("failed to send ping message")?;
 
         let (tx, rx) = watch::channel(State::Connecting);
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let mut receiver = receiver_builder.build();
             let timeout = Duration::from_secs(1);
             let mut should_continue = true;
 
-            while should_continue && !child_token.is_cancelled() {
+            while should_continue && !receiver_cancel.is_cancelled() {
                 if let Ok(Some(packet)) = receiver.receive(timeout) {
                     let msg = serde_json::from_str::<Message>(packet);
                     if let Ok(ref msg) = msg {
@@ -132,13 +148,17 @@ impl TonlibjsonClient {
                 }
             }
 
+            drop(receiver);
             tracing::trace!("recv thread exited");
         });
 
         Ok(TonlibjsonClient {
-            sender,
-            responses,
-            drop_guard: Arc::new(cancel_token.drop_guard()),
+            connection: Arc::new(Connection {
+                sender,
+                responses,
+                cancel: cancel_token,
+                thread: Some(thread),
+            }),
             state: rx,
             ready: None,
         })
@@ -184,15 +204,11 @@ where
         match serde_json::to_string(&req) {
             Ok(json) => {
                 let (tx, rx) = oneshot::channel::<Response>();
-                self.responses.insert(req.id, tx);
+                self.connection.responses.insert(req.id, tx);
 
-                match self.sender.send(&json) {
-                    Ok(_) => ResponseFuture::new(
-                        rx,
-                        Arc::clone(&self.drop_guard),
-                        req.id,
-                        Arc::clone(&self.responses),
-                    ),
+                let response = ResponseFuture::new(rx, self.connection.clone(), req.id);
+                match self.connection.sender.send(&json) {
+                    Ok(()) => response,
                     Err(e) => ResponseFuture::failed(e),
                 }
             }
@@ -209,9 +225,8 @@ enum ResponseState {
     Rx {
         #[pin]
         rx: oneshot::Receiver<Response>,
-        drop_guard: Arc<DropGuard>,
+        connection: Arc<Connection>,
         request_id: RequestId,
-        request_storage: Arc<RequestStorage>,
     },
 }
 
@@ -227,11 +242,11 @@ impl<R> PinnedDrop for ResponseFuture<R> {
     fn drop(self: Pin<&mut Self>) {
         if let ResponseState::Rx {
             request_id,
-            request_storage,
+            connection,
             ..
         } = &self.state
         {
-            request_storage.remove(request_id);
+            connection.responses.remove(request_id);
         }
     }
 }
@@ -239,16 +254,14 @@ impl<R> PinnedDrop for ResponseFuture<R> {
 impl<R> ResponseFuture<R> {
     fn new(
         rx: oneshot::Receiver<Response>,
-        drop_guard: Arc<DropGuard>,
+        connection: Arc<Connection>,
         request_id: RequestId,
-        request_storage: Arc<RequestStorage>,
     ) -> Self {
         Self {
             state: ResponseState::Rx {
                 rx,
-                drop_guard,
+                connection,
                 request_id,
-                request_storage,
             },
             _phantom: PhantomData,
         }
@@ -408,10 +421,24 @@ fn init_config(config: TonConfig) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use crate::client::{Message, Request};
+    use crate::client::{Message, Request, TonlibjsonClient};
     use serde_json::json;
     use std::str::FromStr;
+    use tower::Service;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn pending_request_keeps_the_receiver_alive_until_the_response_is_consumed() {
+        let mut client = TonlibjsonClient::new(Default::default()).unwrap();
+        let sender = client.connection.sender.clone();
+        let request = client.call(json!({"@type": "getLogVerbosityLevel"}));
+
+        drop(client);
+        let response = request.await.unwrap();
+
+        assert_eq!(response["@type"], "logVerbosityLevel");
+        assert_eq!(sender.send("{}").unwrap_err().to_string(), "client closed");
+    }
 
     #[test]
     fn data_is_flatten() {

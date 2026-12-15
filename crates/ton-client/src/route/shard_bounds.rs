@@ -9,32 +9,6 @@ pub struct ShardBounds {
 }
 
 impl ShardBounds {
-    pub fn from_left(left: BlockHeader) -> Self {
-        Self {
-            left: Some(left),
-            right: None,
-            right_seqno: None,
-        }
-    }
-
-    pub fn from_right(right: BlockHeader) -> Self {
-        Self {
-            left: None,
-            right_seqno: Some(right.id.seqno),
-            right: Some(right),
-        }
-    }
-
-    pub fn from_right_seqno(right_seqno: Seqno) -> Self {
-        Self {
-            left: None,
-            right_seqno: Some(right_seqno),
-            right: None,
-        }
-    }
-}
-
-impl ShardBounds {
     pub fn right(&self) -> Option<&BlockHeader> {
         self.right.as_ref()
     }
@@ -44,6 +18,7 @@ impl ShardBounds {
     }
 
     pub fn right_replace(&mut self, right: BlockHeader) -> Option<BlockHeader> {
+        self.right_seqno.get_or_insert(right.id.seqno);
         self.right.replace(right)
     }
 

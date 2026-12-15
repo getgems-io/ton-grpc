@@ -7,17 +7,31 @@ use anyhow::Result;
 use base64::Engine;
 use std::fs::{File, OpenOptions};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt, ReuseDirective};
 use ton_config::{LiteServer, LiteServerId, TonConfig};
 
 pub type ServerKey = [u8; 32];
 
+enum ServerMode {
+    Ephemeral,
+    CpuLimited { quota_us: i64 },
+    Shared,
+}
+
+const CPU_PERIOD_US: i64 = 10_000;
+const FAST: ServerMode = ServerMode::CpuLimited {
+    quota_us: CPU_PERIOD_US,
+};
+const SLOW: ServerMode = ServerMode::CpuLimited {
+    quota_us: CPU_PERIOD_US / 4,
+};
+
 pub struct LocalLiteServer {
-    #[allow(unused)]
-    genesis: ContainerAsync<Genesis>,
-    #[allow(unused)]
     liteserver: ContainerAsync<LiteServerImage>,
+    // Drop the server before releasing the shared chain.
+    _genesis: Arc<ContainerAsync<Genesis>>,
     server_key: ServerKey,
     addr: SocketAddrV4,
     config: TonConfig,
@@ -33,7 +47,38 @@ impl LocalLiteServer {
     pub async fn new() -> Result<Self> {
         let genesis = Genesis::default().start().await?;
 
-        Self::start(genesis, false).await
+        Self::start(Arc::new(genesis), ServerMode::Ephemeral).await
+    }
+
+    /// Two independent LiteServers on the same ephemeral chain. The image
+    /// uses a fixed public key, so distinguish the servers by their addresses.
+    pub async fn pair() -> Result<[Self; 2]> {
+        Self::start_pair(ServerMode::Ephemeral, ServerMode::Ephemeral).await
+    }
+
+    /// Two ephemeral servers on one chain, capped at 1 and 0.25 CPU.
+    pub async fn asymmetric_pair() -> Result<[Self; 2]> {
+        Self::start_pair(FAST, SLOW).await
+    }
+
+    /// Three ephemeral servers on one chain, capped at 1, 1 and 0.25 CPU.
+    pub async fn asymmetric_trio() -> Result<[Self; 3]> {
+        let genesis = Arc::new(Genesis::default().start().await?);
+        let (first, second, third) = tokio::join!(
+            Self::start(genesis.clone(), FAST),
+            Self::start(genesis.clone(), FAST),
+            Self::start(genesis, SLOW)
+        );
+        Ok([first?, second?, third?])
+    }
+
+    async fn start_pair(first_mode: ServerMode, second_mode: ServerMode) -> Result<[Self; 2]> {
+        let genesis = Arc::new(Genesis::default().start().await?);
+        let (first, second) = tokio::join!(
+            Self::start(genesis.clone(), first_mode),
+            Self::start(genesis, second_mode)
+        );
+        Ok([first?, second?])
     }
 
     /// Starts or reuses one named container pair on the current Docker host.
@@ -58,7 +103,7 @@ impl LocalLiteServer {
             .start()
             .await?;
 
-        Self::start(genesis, true).await
+        Self::start(Arc::new(genesis), ServerMode::Shared).await
     }
 
     /// Reuses the shared pair while preventing concurrent mutating tests.
@@ -74,34 +119,37 @@ impl LocalLiteServer {
         })
     }
 
-    async fn start(genesis: ContainerAsync<Genesis>, shared: bool) -> Result<Self> {
+    async fn start(genesis: Arc<ContainerAsync<Genesis>>, mode: ServerMode) -> Result<Self> {
         let mut config_bytes = vec![];
         genesis
             .copy_file_from("/usr/share/data/global.config.json", &mut config_bytes)
             .await?;
         let config = TonConfig::try_from(config_bytes.as_slice())?;
-        let liteserver = if shared {
-            LiteServerImage::new(config_bytes)
+        let image = LiteServerImage::new(config_bytes);
+        let request = match mode {
+            ServerMode::Ephemeral => image.into(),
+            ServerMode::CpuLimited { quota_us } => image.with_host_config_modifier(move |host| {
+                host.cpu_period = Some(CPU_PERIOD_US);
+                host.cpu_quota = Some(quota_us);
+            }),
+            ServerMode::Shared => image
                 .with_container_name("testcontainers-ton-liteserver-v4-2-0")
-                .with_reuse(ReuseDirective::Always)
-                .start()
-                .await?
-        } else {
-            LiteServerImage::new(config_bytes).start().await?
+                .with_reuse(ReuseDirective::Always),
         };
+        let liteserver = request.start().await?;
         let port = liteserver.get_host_port_ipv4(30004).await?;
 
+        let key = "Wha42OjSNvDaHOjhZhUZu0zW/+wu/+PaltND/a0FbuI=".to_owned();
         let server_key: ServerKey = base64::engine::general_purpose::STANDARD
-            .decode("Wha42OjSNvDaHOjhZhUZu0zW/+wu/+PaltND/a0FbuI=")?
+            .decode(&key)?
             .as_slice()
             .try_into()?;
 
         let addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port);
-        let key = base64::engine::general_purpose::STANDARD.encode(server_key);
 
         Ok(Self {
-            genesis,
             liteserver,
+            _genesis: genesis,
             server_key,
             addr,
             config: config.with_liteserver(LiteServer::new(LiteServerId { key }, addr)),

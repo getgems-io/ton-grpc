@@ -81,7 +81,6 @@ mod integration {
     use crate::route::{Seqno, ShardId};
     use crate::{Client, TonService};
     use rstest::{fixture, rstest};
-    use std::time::Duration;
     use testcontainers_ton::{LocalLiteServer, SharedLiteServer};
     use ton_liteserver_client::adapter::LiteServerAdapter;
     use ton_liteserver_client::client::LiteServerClient;
@@ -146,13 +145,12 @@ mod integration {
     }
 
     async fn wait_for_seqno(registry: &Registry, shard_id: &ShardId) -> Seqno {
-        for _ in 0..50 {
+        loop {
+            let changed = registry.changed();
             if let Some(seqno) = registry.get_last_seqno(shard_id) {
                 return seqno;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            changed.await;
         }
-
-        panic!("shard header was not stored in registry within timeout");
     }
 }
