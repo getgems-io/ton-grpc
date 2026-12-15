@@ -260,7 +260,11 @@ impl<F> TonClientBuilder<F> {
                     self.retry_max_delay,
                 ))
             }))
-            .service(Balance::from_nodes(nodes).with_ready_timeout(self.ready_timeout));
+            .service(
+                Balance::from_nodes(nodes)
+                    .with_connection_health()
+                    .with_ready_timeout(self.ready_timeout),
+            );
 
         Ok(svc)
     }
@@ -522,7 +526,7 @@ mod tests {
                 )))
             }));
         let node = test_node(factory, 256, "failed".into());
-        let pool = Balance::new(Router::new([node]));
+        let pool = Balance::new(Router::new([node])).with_connection_health();
         let budget = TpsBudget::new(Duration::from_secs(10), 10, 0.1);
         let retry = Retry::new(RetryPolicy::new(budget, 1, Duration::from_secs(1)), pool);
         let client = ErrorService::new(Timeout::new(retry, Duration::from_secs(10)));
@@ -533,16 +537,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn p2c_prefers_a_connected_peer_over_a_cached_failure() {
+    async fn p2c_finds_a_connected_peer_among_cached_failures() {
         let [_, slow] = warmed_nodes(256).await;
-        let factory = service_fn(|()| ready(Err::<Transport, _>(anyhow::anyhow!("offline"))));
-        let mut failed = test_node(factory, 256, "failed".into());
-        failed.ready().await.unwrap();
-        let pool = Balance::new(Router::new([failed, slow]));
+        let nodes = [failed_node().await, failed_node().await, slow];
+        let pool = Balance::new(Router::new(nodes)).with_connection_health();
 
-        let response = pool.oneshot(Sync::default()).await;
+        let mut responses = Vec::new();
+        for _ in 0..32 {
+            responses.push(pool.clone().oneshot(Sync::default()).await.unwrap());
+        }
 
-        assert_eq!(response.unwrap(), SLOW);
+        assert_eq!(responses, [SLOW; 32]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_failure_does_not_bypass_the_queue_for_a_busy_peer() {
+        let [mut fast, _] = warmed_nodes(1).await;
+        let pool =
+            Balance::new(Router::new([failed_node().await, fast.clone()])).with_connection_health();
+        fast.ready().await.unwrap();
+        let mut request = std::pin::pin!(pool.oneshot(Sync::default()));
+
+        let queued = futures::poll!(request.as_mut());
+        drop(fast);
+
+        assert!(queued.is_pending());
+        assert_eq!(request.await.unwrap(), FAST);
     }
 
     #[tokio::test(start_paused = true)]
@@ -600,6 +620,18 @@ mod tests {
         fn last_seqno(&self) -> Option<i32> {
             Some(1)
         }
+    }
+
+    async fn failed_node() -> Node {
+        let factory = ServiceBuilder::new()
+            .rate_limit(1, Duration::from_secs(60))
+            .service(service_fn(|()| {
+                ready(Err::<Transport, _>(anyhow::anyhow!("offline")))
+            }));
+        let mut node = test_node(factory, 256, "failed".into());
+        (&mut node).oneshot(Sync::default()).await.unwrap_err();
+        node.ready().await.unwrap();
+        node
     }
 
     async fn warmed_pool() -> Balance<Node> {

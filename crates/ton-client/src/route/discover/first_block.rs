@@ -91,6 +91,7 @@ where
 
         let mut timer = interval(Duration::from_secs(30));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut retry_delay = Duration::from_millis(250);
 
         loop {
             timer.tick().await;
@@ -104,6 +105,10 @@ where
                 if let Some(tx) = self.initialized.take() {
                     let _ = tx.send(());
                 }
+            } else if self.current.is_none() {
+                // The normal refresh period exceeds the startup deadline.
+                timer.reset_after(retry_delay);
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(4));
             }
         }
     }

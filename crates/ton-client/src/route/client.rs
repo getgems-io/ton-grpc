@@ -178,7 +178,7 @@ mod tests {
     use crate::Router;
     use crate::pool::Balance;
     use crate::route::tests::header;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Wake, Waker};
     use ton_tower::response::MasterchainInfo;
     use tower::ServiceExt;
@@ -236,7 +236,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn clones_wait_for_the_first_block_without_self_waking() {
-        let mut client = RoutedClient::new("test".into(), Stub);
+        let mut client = RoutedClient::new("test".into(), Stub::default());
         let mut other = client.clone();
         let wake = Arc::new(WakeFlag::default());
         let waker = Waker::from(wake.clone());
@@ -254,8 +254,23 @@ mod tests {
         assert_eq!(info.last, header(1).id);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn transient_first_block_failure_recovers_before_default_readiness_timeout() {
+        let stub = Stub {
+            fail_lookup: Some(2),
+            ..Default::default()
+        };
+        let node = RoutedClient::new("test".into(), stub);
+        let start = tokio::time::Instant::now();
+
+        let info = node.oneshot(GetMasterchainInfo::default()).await.unwrap();
+
+        assert_eq!(info.last, header(1).id);
+        assert!(start.elapsed() < crate::pool::DEFAULT_READY_TIMEOUT);
+    }
+
     async fn syncing_node() -> RoutedClient<Stub> {
-        let mut node = RoutedClient::new("test".into(), Stub);
+        let mut node = RoutedClient::new("test".into(), Stub::default());
         ServiceExt::<Sync>::ready(&mut node).await.unwrap();
         node.registry.upsert_left(&header(1));
         node.registry.upsert_right_end(&header(2).id);
@@ -279,8 +294,29 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
-    struct Stub;
+    #[derive(Clone, Default)]
+    struct Stub {
+        lookups: Arc<AtomicUsize>,
+        fail_lookup: Option<usize>,
+    }
+
+    impl Service<LookUpBlockBySeqno> for Stub {
+        type Response = <LookUpBlockBySeqno as Request>::Response;
+        type Error = anyhow::Error;
+        type Future = Ready<anyhow::Result<Self::Response>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<anyhow::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: LookUpBlockBySeqno) -> Self::Future {
+            let lookup = self.lookups.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.fail_lookup == Some(lookup) {
+                return ready(Err(anyhow::anyhow!("temporary lookup failure")));
+            }
+            ready(Ok(header(1).id))
+        }
+    }
 
     macro_rules! respond {
         ($request:ty, $response:expr) => {
@@ -309,7 +345,6 @@ mod tests {
         }
     );
     respond!(Sync, header(1).id);
-    respond!(LookUpBlockBySeqno, header(1).id);
     respond!(GetBlockHeader, header(1));
     respond!(GetShards, vec![]);
 }
