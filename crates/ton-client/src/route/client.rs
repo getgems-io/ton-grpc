@@ -14,7 +14,7 @@ use tower::load::Load;
 #[derive(Clone)]
 pub struct RoutedClient<S> {
     client: S,
-    _first_block_handle: FirstBlockDiscoverActorHandle,
+    first_block_handle: FirstBlockDiscoverActorHandle,
     last_block_handle: LastBlockDiscoverActorHandle,
     registry: Arc<Registry>,
 }
@@ -79,7 +79,7 @@ where
 
         Self {
             client,
-            _first_block_handle: first_block_handle,
+            first_block_handle,
             last_block_handle,
             registry,
         }
@@ -87,17 +87,8 @@ where
 }
 
 impl<S> RoutedClient<S> {
-    fn edges_defined(&self) -> bool {
-        let Some(master_shard_id) = self
-            .last_block_handle
-            .last_value()
-            .as_ref()
-            .map(|info| (info.last.workchain, info.last.shard))
-        else {
-            return false;
-        };
-
-        self.registry.edges_defined(&master_shard_id)
+    pub(crate) fn poll_initialized(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.first_block_handle.poll_initialized(cx)
     }
 }
 
@@ -107,13 +98,7 @@ impl<S> Service<GetMasterchainInfo> for RoutedClient<S> {
     type Future = Ready<Result<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.edges_defined() {
-            Poll::Ready(Ok(()))
-        } else {
-            cx.waker().wake_by_ref();
-
-            Poll::Pending
-        }
+        self.poll_initialized(cx).map(Ok)
     }
 
     fn call(&mut self, _: GetMasterchainInfo) -> Self::Future {
@@ -140,13 +125,8 @@ macro_rules! forward_service {
                 type Future = <S as Service<$req>>::Future;
 
                 fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-                    if self.edges_defined() {
-                        return self.client.poll_ready(cx);
-                    }
-
-                    cx.waker().wake_by_ref();
-
-                    Poll::Pending
+                    std::task::ready!(self.poll_initialized(cx));
+                    self.client.poll_ready(cx)
                 }
 
                 fn call(&mut self, req: $req) -> Self::Future {
@@ -186,4 +166,77 @@ where
     fn load(&self) -> Self::Metric {
         self.client.load()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::tests::header;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Wake, Waker};
+    use ton_tower::response::MasterchainInfo;
+    use tower::ServiceExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn clones_wait_for_the_first_block_without_self_waking() {
+        let mut client = RoutedClient::new("test".into(), Stub);
+        let mut other = client.clone();
+        let wake = Arc::new(WakeFlag::default());
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let pending = Service::<GetMasterchainInfo>::poll_ready(&mut client, &mut cx);
+        let self_woke = wake.0.load(Ordering::Relaxed);
+        let ready = ServiceExt::<Sync>::ready(&mut other).await.is_ok();
+        let notified = wake.0.load(Ordering::Relaxed);
+        let info = client.oneshot(GetMasterchainInfo::default()).await.unwrap();
+
+        assert!(pending.is_pending());
+        assert!(!self_woke);
+        assert!(ready && notified);
+        assert_eq!(info.last, header(1).id);
+    }
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone)]
+    struct Stub;
+
+    macro_rules! respond {
+        ($request:ty, $response:expr) => {
+            impl Service<$request> for Stub {
+                type Response = <$request as Request>::Response;
+                type Error = anyhow::Error;
+                type Future = Ready<anyhow::Result<Self::Response>>;
+
+                fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<anyhow::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+
+                fn call(&mut self, _: $request) -> Self::Future {
+                    ready(Ok($response))
+                }
+            }
+        };
+    }
+
+    respond!(
+        GetMasterchainInfo,
+        MasterchainInfo {
+            last: header(1).id,
+            init: header(1).id,
+            state_root_hash: String::new(),
+        }
+    );
+    respond!(Sync, header(1).id);
+    respond!(LookUpBlockBySeqno, header(1).id);
+    respond!(GetBlockHeader, header(1));
+    respond!(GetShards, vec![]);
 }

@@ -75,12 +75,66 @@ impl Stream for LiteServerDiscoverHandle {
     }
 }
 
-pub(crate) type Snapshot<S> = Result<Arc<[S]>, Arc<dyn std::error::Error + Send + Sync>>;
+type Snapshot<S> = Result<Arc<[S]>, Arc<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Clone)]
+pub(crate) enum Nodes<S> {
+    Fixed(Arc<[S]>),
+    Live(DiscoveredNodes<S>),
+}
+
+impl<S> Nodes<S> {
+    /// Only a live source can be temporarily empty between snapshots.
+    pub(crate) fn snapshot(&self) -> Result<Option<Arc<[S]>>, crate::route::Error> {
+        match self {
+            Self::Fixed(nodes) => Ok(Some(nodes.clone())),
+            Self::Live(source) => {
+                let nodes = source.snapshot().map_err(crate::route::Error::Discovery)?;
+                Ok((!nodes.is_empty()).then_some(nodes))
+            }
+        }
+    }
+}
+
+impl<S: Clone + Send + Sync + 'static> Nodes<S> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        match self {
+            Self::Fixed(_) => Poll::Ready(Ok(())),
+            Self::Live(nodes) => nodes.poll_ready(cx),
+        }
+    }
+
+    pub(crate) async fn changed(&mut self) -> Option<()> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::Live(nodes) => nodes.rx.changed().await.ok(),
+        }
+    }
+}
+
 pub(crate) struct DiscoveredNodes<S> {
     rx: watch::Receiver<Snapshot<S>>,
+    waiter: Option<WatchStream<Snapshot<S>>>,
     _handle: Arc<AbortOnDropHandle<()>>,
+}
+
+impl<S> Clone for DiscoveredNodes<S> {
+    fn clone(&self) -> Self {
+        // Each attempt reads the current snapshot before waiting for later versions.
+        let mut rx = self.rx.clone();
+        rx.mark_unchanged();
+        Self {
+            rx,
+            waiter: None,
+            _handle: self._handle.clone(),
+        }
+    }
+}
+
+impl<S> DiscoveredNodes<S> {
+    fn snapshot(&self) -> Snapshot<S> {
+        self.rx.borrow().clone()
+    }
 }
 
 impl<S: Clone + Send + Sync + 'static> DiscoveredNodes<S> {
@@ -88,31 +142,56 @@ impl<S: Clone + Send + Sync + 'static> DiscoveredNodes<S> {
     where
         D: Discover<Service = S, Error: Into<BoxError>, Key: Hash + Send> + Send + 'static,
     {
+        Self::with_initializer(discover, |_, _| Poll::Ready(()))
+    }
+
+    pub(crate) fn with_initializer<D>(
+        discover: D,
+        initialize: fn(&mut S, &mut Context<'_>) -> Poll<()>,
+    ) -> Self
+    where
+        D: Discover<Service = S, Error: Into<BoxError>, Key: Hash + Send> + Send + 'static,
+    {
         let (tx, rx) = watch::channel(Ok(Arc::from([])));
-        let handle = LiteServerDiscoverActor { discover, tx }.spawn_cancellable();
+        let handle = LiteServerDiscoverActor {
+            discover,
+            tx,
+            initialize,
+        }
+        .spawn_cancellable();
 
         Self {
             rx,
+            waiter: None,
             _handle: Arc::new(handle),
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Snapshot<S> {
-        self.rx.borrow().clone()
+    pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        loop {
+            let nodes = self.rx.borrow_and_update().clone()?;
+            if !nodes.is_empty() {
+                self.waiter = None;
+                return Poll::Ready(Ok(()));
+            }
+            let waiter = self
+                .waiter
+                .get_or_insert_with(|| WatchStream::from_changes(self.rx.clone()));
+            if std::task::ready!(waiter.poll_next_unpin(cx)).is_none() {
+                return Poll::Ready(Err(crate::route::Error::RouteUnknown.into()));
+            }
+        }
     }
 
-    pub(crate) fn snapshot_and_update(&mut self) -> (Snapshot<S>, bool) {
-        let snapshot = self.rx.borrow_and_update();
-        (snapshot.clone(), snapshot.has_changed())
-    }
-
-    pub(crate) fn changes(&self) -> WatchStream<Snapshot<S>> {
+    #[cfg(test)]
+    fn changes(&self) -> WatchStream<Snapshot<S>> {
         WatchStream::from_changes(self.rx.clone())
     }
 }
 
 struct LiteServerDiscoverActor<D: Discover> {
     discover: D,
+    initialize: fn(&mut D::Service, &mut Context<'_>) -> Poll<()>,
     tx: watch::Sender<Snapshot<D::Service>>,
 }
 
@@ -125,32 +204,46 @@ where
 
     async fn run(self) {
         let mut discover = pin!(self.discover);
-        let mut nodes = HashMap::new();
+        let mut pending = HashMap::new();
+        let mut ready = HashMap::new();
+        let mut closed = false;
 
         poll_fn(|cx| {
             // Apply all immediately available changes before publishing a replacement pool.
             let mut changed = false;
-            let status = loop {
+            while !closed {
                 match discover.as_mut().poll_discover(cx) {
                     Poll::Ready(Some(Ok(Change::Insert(key, service)))) => {
-                        nodes.insert(key, service);
-                        changed = true;
+                        changed |= ready.remove(&key).is_some();
+                        pending.insert(key, service);
                     }
                     Poll::Ready(Some(Ok(Change::Remove(key)))) => {
-                        changed |= nodes.remove(&key).is_some();
+                        pending.remove(&key);
+                        changed |= ready.remove(&key).is_some();
                     }
                     Poll::Ready(Some(Err(error))) => {
                         let _ = self.tx.send(Err(Arc::from(error.into())));
                         return Poll::Ready(());
                     }
-                    Poll::Ready(None) => break Poll::Ready(()),
-                    Poll::Pending => break Poll::Pending,
+                    Poll::Ready(None) => closed = true,
+                    Poll::Pending => break,
                 }
-            };
-            if changed {
-                let _ = self.tx.send(Ok(nodes.values().cloned().collect()));
             }
-            status
+
+            // Finite config streams may close before their nodes finish initializing.
+            for (key, node) in pending.extract_if(|_, node| (self.initialize)(node, cx).is_ready())
+            {
+                ready.insert(key, node);
+                changed = true;
+            }
+            if changed {
+                let _ = self.tx.send(Ok(ready.values().cloned().collect()));
+            }
+            if closed && pending.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
         })
         .await
     }
@@ -160,12 +253,77 @@ where
 mod tests {
     use super::*;
     use anyhow::anyhow;
-    use futures::{TryStreamExt, stream};
+    use futures::{FutureExt, TryStreamExt, stream};
     use std::convert::Infallible;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::str::FromStr;
     use tokio::sync::{mpsc, oneshot};
     use tokio_stream::wrappers::ReceiverStream;
+
+    #[tokio::test]
+    async fn removing_an_initializing_node_cancels_its_wait() {
+        let (start, pending) = oneshot::channel::<()>();
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Change::Insert(1, pending.shared())).await.unwrap();
+        let discover = ReceiverStream::new(rx).map(Ok::<_, Infallible>);
+        let nodes = DiscoveredNodes::with_initializer(discover, |init, cx| {
+            init.poll_unpin(cx).map(Result::unwrap)
+        });
+
+        tx.send(Change::Remove(1)).await.unwrap();
+        drop(tx);
+        let published = nodes.changes().next().await;
+
+        assert!(published.is_none());
+        assert!(start.is_closed());
+    }
+
+    #[tokio::test]
+    async fn publishing_the_first_initialized_node_wakes_all_waiters() {
+        let (start, pending) = oneshot::channel::<()>();
+        let discover = stream::iter([Ok::<_, Infallible>(Change::Insert(1, pending.shared()))]);
+        let nodes = DiscoveredNodes::with_initializer(discover, |init, cx| {
+            init.poll_unpin(cx).map(Result::unwrap)
+        });
+        let mut waiting = [nodes.clone(), nodes]
+            .into_iter()
+            .map(|mut nodes| async move { poll_fn(|cx| nodes.poll_ready(cx)).await })
+            .collect::<stream::FuturesUnordered<_>>();
+        let before = futures::poll!(waiting.next());
+
+        start.send(()).unwrap();
+        let first = waiting.next().await;
+        let second = waiting.next().await;
+
+        assert!(before.is_pending());
+        assert!(matches!(first, Some(Ok(()))));
+        assert!(matches!(second, Some(Ok(()))));
+    }
+
+    #[tokio::test]
+    async fn initialization_publishes_only_ready_nodes_even_after_discovery_ends() {
+        let (start, pending) = oneshot::channel::<()>();
+        let (done, ready) = oneshot::channel::<()>();
+        done.send(()).unwrap();
+        let discover = stream::iter([
+            Ok::<_, Infallible>(Change::Insert(1, ("late", pending.shared()))),
+            Ok(Change::Insert(2, ("early", ready.shared()))),
+        ]);
+        let nodes = DiscoveredNodes::with_initializer(discover, |(_, init), cx| {
+            init.poll_unpin(cx).map(Result::unwrap)
+        });
+        let mut updates = nodes.changes();
+        let first = updates.next().await.unwrap().unwrap();
+
+        start.send(()).unwrap();
+        let second = updates.next().await.unwrap().unwrap();
+        let closed = updates.next().await;
+
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "early");
+        assert_eq!(second.len(), 2);
+        assert!(closed.is_none());
+    }
 
     #[tokio::test]
     async fn removing_the_last_server_publishes_an_empty_pool() {

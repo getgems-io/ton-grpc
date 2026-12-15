@@ -35,10 +35,6 @@ impl ShardBounds {
 }
 
 impl ShardBounds {
-    pub fn left(&self) -> Option<&BlockHeader> {
-        self.left.as_ref()
-    }
-
     pub fn right(&self) -> Option<&BlockHeader> {
         self.right.as_ref()
     }

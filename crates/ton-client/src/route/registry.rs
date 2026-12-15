@@ -126,12 +126,4 @@ impl Registry {
             }
         }
     }
-
-    pub fn edges_defined(&self, shard_id: &ShardId) -> bool {
-        let Some(shard_bounds) = self.shard_bounds_registry.get(shard_id) else {
-            return false;
-        };
-
-        shard_bounds.left().is_some()
-    }
 }

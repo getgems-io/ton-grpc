@@ -1,16 +1,17 @@
+use crate::pool::Nodes;
 use crate::route::{Error, Route, Routed, choose};
 use std::sync::Arc;
 
-/// Selects nodes from a fixed pool snapshot using their current block ranges.
+/// Selects nodes synchronously from one snapshot of their current block ranges.
 #[derive(Clone)]
 pub struct Router<S> {
-    nodes: Arc<[S]>,
+    pub(crate) nodes: Nodes<S>,
 }
 
 impl<S> Router<S> {
     pub fn new(nodes: impl Into<Arc<[S]>>) -> Self {
         Self {
-            nodes: nodes.into(),
+            nodes: Nodes::Fixed(nodes.into()),
         }
     }
 }
@@ -19,17 +20,25 @@ impl<S: Routed + Clone> Router<S> {
     /// Unknown blocks fall back to the latest nodes. Known blocks that are
     /// still syncing return [`Error::RouteNotAvailable`] so callers can retry.
     pub fn route(&self, route: Route) -> Result<Vec<S>, Error> {
-        match choose(&route, self.nodes.iter()) {
+        self.candidates(route)?.ok_or(Error::RouteUnknown)
+    }
+
+    pub(crate) fn candidates(&self, route: Route) -> Result<Option<Vec<S>>, Error> {
+        let Some(nodes) = self.nodes.snapshot()? else {
+            return Ok(None);
+        };
+        match choose(&route, nodes.iter()) {
             Err(Error::RouteUnknown) => {
                 metrics::counter!("ton_router_miss_count").increment(1);
-                choose(&Route::Latest, self.nodes.iter())
+                choose(&Route::Latest, nodes.iter())
             }
             Err(Error::RouteNotAvailable) => {
                 metrics::counter!("ton_router_delayed_count").increment(1);
                 Err(Error::RouteNotAvailable)
             }
-            Ok(services) => Ok(services),
+            other => other,
         }
+        .map(Some)
     }
 }
 
@@ -38,9 +47,9 @@ mod tests {
     use super::*;
     use crate::route::BlockCriteria;
     use crate::route::registry::Registry;
+    use crate::route::tests::header;
     use rstest::rstest;
     use std::rc::Rc;
-    use ton_tower::response::{BlockHeader, BlockIdExt};
 
     #[rstest]
     #[case::seqno(BlockCriteria::Seqno { shard: i64::MIN, seqno: 21 })]
@@ -123,36 +132,5 @@ mod tests {
         registry.upsert_left(&header(first));
         registry.upsert_right(&header(last));
         registry
-    }
-
-    fn header(seqno: i32) -> BlockHeader {
-        let start_lt = i64::from(seqno) * 10;
-        BlockHeader {
-            id: BlockIdExt {
-                workchain: -1,
-                shard: i64::MIN,
-                seqno,
-                root_hash: String::new(),
-                file_hash: String::new(),
-            },
-            start_lt,
-            end_lt: start_lt + 9,
-            global_id: 0,
-            version: 0,
-            flags: 0,
-            after_merge: false,
-            after_split: false,
-            before_split: false,
-            want_merge: false,
-            want_split: false,
-            validator_list_hash_short: 0,
-            catchain_seqno: 0,
-            min_ref_mc_seqno: 0,
-            is_key_block: false,
-            prev_key_block_seqno: 0,
-            gen_utime: 0,
-            vert_seqno: 0,
-            prev_blocks: Vec::new(),
-        }
     }
 }

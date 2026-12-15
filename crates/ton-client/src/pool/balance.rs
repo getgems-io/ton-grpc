@@ -1,90 +1,58 @@
-use super::discover::{DiscoveredNodes, Snapshot};
+use super::discover::{DiscoveredNodes, Nodes};
 use crate::route::{Error, Routed, Router, ToRoute};
-use futures::StreamExt;
-use itertools::Either;
+use futures::future::BoxFuture;
 use std::fmt::Debug;
-use std::future::Future;
+use std::future::poll_fn;
 use std::hash::Hash;
-use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio_stream::wrappers::WatchStream;
 use ton_tower::IntoRequest;
 use tower::balance::p2c::Balance as P2cBalance;
 use tower::discover::{Discover, ServiceList};
 use tower::load::Load;
-use tower::{BoxError, Service, ServiceExt};
+use tower::{BoxError, Service};
 
+/// Routes each attempt independently. A fixed router always accepts requests.
+/// With discovery, readiness waits for a nonempty snapshot. Only P2C reserves
+/// capacity, once the request and its route are known.
+#[derive(Clone)]
 pub struct Balance<S> {
-    nodes: DiscoveredNodes<S>,
-    pending: Vec<S>,
-    updates: Option<WatchStream<Snapshot<S>>>,
+    router: Router<S>,
 }
 
-impl<S: Clone> Clone for Balance<S> {
-    fn clone(&self) -> Self {
-        Self {
-            nodes: self.nodes.clone(),
-            pending: Vec::new(),
-            updates: None,
-        }
-    }
-}
-
-impl<S: Clone + Send + Sync + 'static> Balance<S> {
-    pub fn new<D>(discover: D) -> Self
-    where
-        D: Discover<Service = S, Error: Into<BoxError>, Key: Hash + Send> + Send + 'static,
-    {
+impl<S> Balance<S> {
+    pub fn new(router: Router<S>) -> Self {
         metrics::describe_counter!("ton_router_miss_count", "Count of misses in router");
         metrics::describe_counter!(
             "ton_router_delayed_count",
             "Count of delayed requests in router"
         );
-
-        Self {
-            nodes: DiscoveredNodes::new(discover),
-            pending: Vec::new(),
-            updates: None,
-        }
+        Self { router }
     }
 
-    fn poll_nodes<R>(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>>
-    where
-        S: Service<R, Error: Into<BoxError>>,
-    {
-        let (snapshot, changed) = self.nodes.snapshot_and_update();
-        let nodes = snapshot?;
-        let candidates = if changed || self.pending.is_empty() {
-            self.pending.clear();
-            Either::Left(nodes.iter().cloned())
-        } else {
-            Either::Right(std::mem::take(&mut self.pending).into_iter())
-        };
-        let mut last_error = None;
-        for mut node in candidates {
-            match node.poll_ready(cx) {
-                Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
-                Poll::Ready(Err(error)) => last_error = Some(error),
-                Poll::Pending => self.pending.push(node),
-            }
-        }
-
-        if self.pending.is_empty()
-            && let Some(error) = last_error
-        {
-            return Poll::Ready(Err(error.into()));
-        }
-        Poll::Pending
+    pub(crate) fn from_nodes(nodes: DiscoveredNodes<S>) -> Self {
+        Self::new(Router {
+            nodes: Nodes::Live(nodes),
+        })
     }
 }
 
-impl<S, F> Service<F> for Balance<S>
+impl<S: Clone + Send + Sync + 'static> Balance<S> {
+    /// Follows a stream of nodes that already have routing data.
+    pub fn from_discovery<D>(discover: D) -> Self
+    where
+        D: Discover<Service = S, Error: Into<BoxError>, Key: Hash + Send> + Send + 'static,
+    {
+        Self::from_nodes(DiscoveredNodes::new(discover))
+    }
+}
+
+impl<S, R> Service<R> for Balance<S>
 where
-    F: ToRoute + IntoRequest<Request: Send> + Send + 'static,
-    S: Clone
-        + Service<F::Request, Error: Into<BoxError>, Future: Send>
-        + Load
+    R: ToRoute + IntoRequest<Request: Send + 'static>,
+    S: Service<R::Request, Error: Into<BoxError>, Future: Send>
         + Routed
+        + Clone
+        + Load
         + Send
         + Sync
         + 'static,
@@ -92,39 +60,48 @@ where
 {
     type Response = S::Response;
     type Error = BoxError;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = BoxFuture<'static, Result<Self::Response, BoxError>>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        loop {
-            if let Poll::Ready(result) = self.poll_nodes::<F::Request>(cx) {
-                // Release readiness permits before P2C polls the selected nodes.
-                self.pending.clear();
-                self.updates = None;
-                return Poll::Ready(result);
-            }
-
-            let updates = self.updates.get_or_insert_with(|| self.nodes.changes());
-            match updates.poll_next_unpin(cx) {
-                Poll::Ready(Some(_)) => continue,
-                Poll::Ready(None) if self.pending.is_empty() => {
-                    return Poll::Ready(Err(Error::RouteUnknown.into()));
-                }
-                _ => return Poll::Pending,
-            }
-        }
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.router.nodes.poll_ready(cx)
     }
 
-    fn call(&mut self, req: F) -> Self::Future {
-        let services = self
-            .nodes
-            .snapshot()
-            .map_err(BoxError::from)
-            .and_then(|nodes| Router::new(nodes).route(req.to_route()).map_err(Into::into));
+    fn call(&mut self, req: R) -> Self::Future {
+        let route = req.to_route();
+        let request = req.into_request();
+        let mut router = self.router.clone();
+        let initial = router.candidates(route);
 
         Box::pin(async move {
-            P2cBalance::new(ServiceList::new(services?))
-                .oneshot(req.into_request())
-                .await
+            let mut selected = initial?;
+            let response = loop {
+                let Some(services) = selected else {
+                    router.nodes.changed().await.ok_or(Error::RouteUnknown)?;
+                    selected = router.candidates(route)?;
+                    continue;
+                };
+
+                let mut p2c = P2cBalance::new(ServiceList::new(services));
+                let ready = poll_fn(|cx| match p2c.poll_ready(cx) {
+                    // Tower evicts failed endpoints. A fixed list cannot replenish itself.
+                    Poll::Pending if p2c.is_empty() => {
+                        Poll::Ready(Err(Error::RouteNotAvailable.into()))
+                    }
+                    result => result,
+                });
+
+                // Re-route only while waiting, never after dispatch.
+                tokio::select! {
+                    biased;
+                    Some(()) = router.nodes.changed() => selected = router.candidates(route)?,
+                    result = ready => {
+                        result?;
+                        break p2c.call(request);
+                    }
+                }
+            };
+            drop(router);
+            response.await
         })
     }
 }
@@ -133,21 +110,116 @@ where
 mod tests {
     use super::*;
     use crate::route::BlockCriteria;
-    use futures::stream;
-    use mockall::mock;
+    use futures::{StreamExt, stream};
+    use rstest::rstest;
     use std::future::{Ready, ready};
+    use std::time::Duration;
     use tokio::sync::{mpsc, watch};
     use tokio_stream::wrappers::ReceiverStream;
     use ton_tower::request::GetMasterchainInfo;
+    use ton_tower::service::retry::RetryPolicy;
+    use tower::ServiceExt;
     use tower::discover::Change;
+    use tower::retry::{Retry, budget::TpsBudget};
+
+    #[tokio::test]
+    async fn readiness_does_not_depend_on_request_capacity() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut pool =
+            Balance::from_discovery(ReceiverStream::new(rx).take(1).map(Ok::<_, BoxError>));
+        tx.send(Change::Insert(1, Node::Busy)).await.unwrap();
+        tx.closed().await;
+
+        let result = futures::poll!(ServiceExt::<GetMasterchainInfo>::ready(&mut pool));
+
+        assert!(matches!(result, Poll::Ready(Ok(_))));
+    }
+
+    #[tokio::test]
+    async fn waiting_request_uses_replacement_even_if_old_node_never_wakes() {
+        let (tx, rx) = mpsc::channel(2);
+        let mut pool =
+            Balance::from_discovery(ReceiverStream::new(rx).take(2).map(Ok::<_, BoxError>));
+        tx.send(Change::Insert(1, Node::Busy)).await.unwrap();
+        ServiceExt::<GetMasterchainInfo>::ready(&mut pool)
+            .await
+            .unwrap();
+        let mut waiting = stream::FuturesUnordered::new();
+        waiting.push(pool.call(GetMasterchainInfo::default()));
+        let before = futures::poll!(waiting.next());
+
+        let (_, seqno) = watch::channel(20);
+        tx.send(Change::Insert(1, Node::Ready("new", seqno)))
+            .await
+            .unwrap();
+        tx.closed().await;
+        let after = futures::poll!(waiting.next());
+
+        assert!(before.is_pending());
+        assert!(matches!(after, Poll::Ready(Some(Ok("new")))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_recomputes_candidates_after_a_failed_call() {
+        let (advance, seqno) = watch::channel(19);
+        let pool = Balance::from_discovery(ServiceList::new([
+            Node::FailAndAdvance(advance),
+            Node::Ready("new", seqno),
+        ]));
+        let policy = RetryPolicy::new(TpsBudget::default(), 1, Duration::from_secs(1));
+
+        let result = Retry::new(policy, pool)
+            .oneshot(GetMasterchainInfo::default())
+            .await;
+
+        assert_eq!(result.unwrap(), "new");
+    }
+
+    #[rstest]
+    #[case::before_call(true)]
+    #[case::after_call_before_first_poll(false)]
+    #[tokio::test]
+    async fn request_survives_an_empty_pool_between_updates(#[case] remove_before_call: bool) {
+        let (tx, rx) = mpsc::channel(1);
+        let mut pool = Balance::from_discovery(ReceiverStream::new(rx).map(Ok::<_, BoxError>));
+        tx.send(Change::Insert(1, Node::Busy)).await.unwrap();
+        ServiceExt::<GetMasterchainInfo>::ready(&mut pool)
+            .await
+            .unwrap();
+        let waiting = (!remove_before_call).then(|| pool.call(GetMasterchainInfo::default()));
+
+        tx.send(Change::Remove(1)).await.unwrap();
+        let permit = tx.reserve().await.unwrap();
+        let mut request = waiting.unwrap_or_else(|| pool.call(GetMasterchainInfo::default()));
+        let empty = futures::poll!(&mut request);
+        let (_, seqno) = watch::channel(21);
+        permit.send(Change::Insert(2, Node::Ready("new", seqno)));
+        let result = request.await.unwrap();
+
+        assert!(empty.is_pending());
+        assert_eq!(result, "new");
+    }
+
+    #[tokio::test]
+    async fn closed_discovery_with_no_nodes_reports_unknown_route() {
+        let discover = stream::empty::<Result<Change<i32, Node>, BoxError>>();
+        let mut pool = Balance::from_discovery(discover);
+
+        let result = ServiceExt::<GetMasterchainInfo>::ready(&mut pool).await;
+
+        assert!(matches!(
+            result.err().unwrap().downcast_ref(),
+            Some(Error::RouteUnknown)
+        ));
+    }
 
     #[tokio::test]
     async fn each_call_uses_the_latest_node_at_dispatch() {
         let (_, first) = watch::channel(20);
         let (advance, second) = watch::channel(19);
-        let mut pool = Balance::new(ServiceList::new([
-            node("first", first),
-            node("second", second),
+        let mut pool = Balance::new(Router::new([
+            Node::Ready("first", first),
+            Node::Ready("second", second),
         ]));
         ServiceExt::<GetMasterchainInfo>::ready(&mut pool)
             .await
@@ -164,10 +236,10 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_error_reaches_all_pool_clones() {
-        let discover = stream::iter(vec![Err::<Change<i32, MockService>, BoxError>(
+        let discover = stream::iter(vec![Err::<Change<i32, Node>, BoxError>(
             "discover failed".into(),
         )]);
-        let mut pool = Balance::new(discover);
+        let mut pool = Balance::from_discovery(discover);
         let mut other = pool.clone();
 
         let (first, second) = tokio::join!(
@@ -181,8 +253,8 @@ mod tests {
 
     #[tokio::test]
     async fn returns_pending_when_no_services_and_discover_still_active() {
-        let discover = stream::pending::<Result<Change<i32, MockService>, BoxError>>();
-        let mut pool = Balance::new(discover);
+        let discover = stream::pending::<Result<Change<i32, Node>, BoxError>>();
+        let mut pool = Balance::from_discovery(discover);
 
         let result = futures::poll!(ServiceExt::<GetMasterchainInfo>::ready(&mut pool));
 
@@ -191,8 +263,8 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_runs_until_the_last_pool_is_dropped() {
-        let (tx, rx) = mpsc::channel::<Result<Change<i32, MockService>, BoxError>>(1);
-        let pool = Balance::new(ReceiverStream::new(rx));
+        let (tx, rx) = mpsc::channel::<Result<Change<i32, Node>, BoxError>>(1);
+        let pool = Balance::from_discovery(ReceiverStream::new(rx));
         let other = pool.clone();
         tx.send(Ok(Change::Remove(1))).await.unwrap();
 
@@ -205,68 +277,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_readiness_failure_when_no_node_can_wake_the_pool() {
-        let (tx, rx) = mpsc::channel(1);
-        let discover = ReceiverStream::new(rx).take(1).map(Ok::<_, BoxError>);
-        let mut pool = Balance::new(discover);
-        tx.send(Change::Insert(1, failing_node())).await.unwrap();
-        tx.closed().await;
+    async fn exhausted_candidates_immediately_return_route_not_available() {
+        let pool = Balance::new(Router::new([Node::Failed, Node::Failed]));
 
-        let result = futures::poll!(ServiceExt::<GetMasterchainInfo>::ready(&mut pool));
+        let result = futures::poll!(pool.oneshot(GetMasterchainInfo::default()));
 
-        assert!(matches!(result, Poll::Ready(Err(e)) if e.to_string() == "node failed"));
+        let Poll::Ready(Err(error)) = result else {
+            panic!("expected an immediate routing error");
+        };
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(Error::RouteNotAvailable)
+        ));
     }
 
-    mock! {
-        Service {}
+    #[tokio::test]
+    async fn readiness_failure_does_not_hide_a_healthy_peer() {
+        let (_, seqno) = watch::channel(20);
+        let pool = Balance::new(Router::new([Node::Failed, Node::Ready("healthy", seqno)]));
 
-        impl Clone for Service {
-            fn clone(&self) -> Self;
+        let result = pool.oneshot(GetMasterchainInfo::default()).await;
+
+        assert_eq!(result.unwrap(), "healthy");
+    }
+
+    #[derive(Clone)]
+    enum Node {
+        Ready(&'static str, watch::Receiver<i32>),
+        Busy,
+        Failed,
+        FailAndAdvance(watch::Sender<i32>),
+    }
+
+    impl Service<GetMasterchainInfo> for Node {
+        type Response = &'static str;
+        type Error = BoxError;
+        type Future = Ready<Result<Self::Response, BoxError>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+            match self {
+                Self::Busy => Poll::Pending,
+                Self::Failed => Poll::Ready(Err("node failed".into())),
+                _ => Poll::Ready(Ok(())),
+            }
         }
 
-        impl Service<GetMasterchainInfo> for Service {
-            type Response = &'static str;
-            type Error = BoxError;
-            type Future = Ready<Result<&'static str, BoxError>>;
-
-            fn poll_ready<'a>(&mut self, _cx: &mut Context<'a>) -> Poll<Result<(), BoxError>>;
-            fn call(&mut self, _req: GetMasterchainInfo) -> Ready<Result<&'static str, BoxError>>;
-        }
-
-        impl Load for Service {
-            type Metric = usize;
-
-            fn load(&self) -> usize;
-        }
-
-        impl Routed for Service {
-            fn contains(&self, _chain: &i32, _criteria: &BlockCriteria) -> bool;
-            fn contains_not_available(&self, _chain: &i32, _criteria: &BlockCriteria) -> bool;
-            fn last_seqno(&self) -> Option<i32>;
+        fn call(&mut self, _: GetMasterchainInfo) -> Self::Future {
+            match self {
+                Self::Ready(name, _) => ready(Ok(*name)),
+                Self::FailAndAdvance(advance) => {
+                    advance.send(21).unwrap();
+                    ready(Err("request failed".into()))
+                }
+                _ => panic!("called an unavailable node"),
+            }
         }
     }
 
-    fn node(name: &'static str, seqno: watch::Receiver<i32>) -> MockService {
-        let mut service = MockService::new();
-        let updates = seqno.clone();
-        service
-            .expect_clone()
-            .returning(move || node(name, updates.clone()));
-        service
-            .expect_last_seqno()
-            .returning(move || Some(*seqno.borrow()));
-        service
-            .expect_poll_ready()
-            .returning(|_| Poll::Ready(Ok(())));
-        service.expect_call().returning(move |_| ready(Ok(name)));
-        service
+    impl Load for Node {
+        type Metric = usize;
+
+        fn load(&self) -> usize {
+            0
+        }
     }
 
-    fn failing_node() -> MockService {
-        let mut node = MockService::new();
-        node.expect_clone().returning(failing_node);
-        node.expect_poll_ready()
-            .returning(|_| Poll::Ready(Err("node failed".into())));
-        node
+    impl Routed for Node {
+        fn contains(&self, _: &i32, _: &BlockCriteria) -> bool {
+            unreachable!("only latest routes are used")
+        }
+
+        fn contains_not_available(&self, _: &i32, _: &BlockCriteria) -> bool {
+            unreachable!("only latest routes are used")
+        }
+
+        fn last_seqno(&self) -> Option<i32> {
+            Some(match self {
+                Self::Ready(_, seqno) => *seqno.borrow(),
+                _ => 20,
+            })
+        }
     }
 }
