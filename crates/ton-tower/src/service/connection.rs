@@ -1,7 +1,10 @@
 //! One connection factory per node. Clones of the transport must be handles to
-//! the same connection. Only the manager task creates new transports.
-use crate::actor::AbortOnDropHandle;
+//! the same connection. Only the reconnect actor creates new transports.
+mod reconnect;
+
+use crate::actor::{AbortOnDropHandle, Actor};
 use futures::{StreamExt, future::BoxFuture};
+use reconnect::{Reconnect, State};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -9,17 +12,6 @@ use tokio::sync::watch;
 use tokio_stream::wrappers::WatchStream;
 use tower::Service;
 use tower::load::{CompleteOnResponse, Load, PeakEwma};
-
-type ReconnectSignal = watch::Sender<Option<Arc<anyhow::Error>>>;
-
-/// Each generation has its own reconnect signal. A stale clone cannot
-/// invalidate a newer connection.
-#[derive(Clone)]
-enum State<S> {
-    Connecting,
-    Connected(S, ReconnectSignal),
-    Failed(Arc<anyhow::Error>, Option<ReconnectSignal>),
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{source}")]
@@ -50,45 +42,13 @@ impl<S> Clone for ConnectionManager<S> {
 }
 
 impl<S: Clone + Send + Sync + 'static> ConnectionManager<S> {
-    pub fn new<M, T>(mut factory: M, target: T, default_rtt: Duration, decay: Duration) -> Self
+    pub fn new<M, T>(factory: M, target: T, default_rtt: Duration, decay: Duration) -> Self
     where
         M: Service<T, Response = S, Future: Send> + Send + 'static,
         M::Error: Into<anyhow::Error> + Send,
         T: Clone + Send + 'static,
     {
-        let (tx, rx) = watch::channel(State::Connecting);
-        let task = tokio::spawn(async move {
-            let mut last_error = None;
-            loop {
-                // Publish the cause during backoff. If the factory is already
-                // ready, waiters can proceed directly to the next connection.
-                let ready = std::future::poll_fn(|cx| {
-                    let result = factory.poll_ready(cx);
-                    if result.is_pending()
-                        && let Some(error) = last_error.take()
-                    {
-                        tx.send_replace(State::Failed(error, None));
-                    }
-                    result
-                })
-                .await;
-                if let Err(error) = ready {
-                    tx.send_replace(State::Failed(Arc::new(error.into()), None));
-                    return;
-                }
-                tx.send_replace(State::Connecting);
-                let (reconnect, mut reason) = watch::channel(None);
-                let state = match factory.call(target.clone()).await {
-                    Ok(service) => State::Connected(service, reconnect),
-                    Err(error) => State::Failed(Arc::new(error.into()), Some(reconnect)),
-                };
-                tx.send_replace(state);
-                if reason.changed().await.is_err() {
-                    return;
-                }
-                last_error = reason.borrow().clone();
-            }
-        });
+        let (reconnect, rx) = Reconnect::new(factory, target);
         let load = PeakEwma::new(
             TrackResponse,
             default_rtt,
@@ -100,7 +60,7 @@ impl<S: Clone + Send + Sync + 'static> ConnectionManager<S> {
             waiter: None,
             current: State::Connecting,
             load: Arc::new(Mutex::new(load)),
-            task: Arc::new(AbortOnDropHandle::new(task)),
+            task: Arc::new(reconnect.spawn_cancellable()),
         }
     }
 
