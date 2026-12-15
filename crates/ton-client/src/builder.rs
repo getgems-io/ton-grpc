@@ -105,7 +105,7 @@ impl<F> TonClientBuilder<F> {
             timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(5),
             route_timeout: Duration::from_secs(10),
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(3),
             ewma_default_rtt: Duration::from_millis(70),
             ewma_decay: Duration::from_secs(10),
             retry_enabled: true,
@@ -169,7 +169,7 @@ impl<F> TonClientBuilder<F> {
         self
     }
 
-    /// One node call after dispatch, including discovery probes (default 5s).
+    /// One node call after dispatch, including discovery probes (default 3s).
     pub fn set_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
@@ -318,6 +318,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn dispatched_request_times_out_after_three_seconds_by_default() {
+        let service = service_fn(|_: Sync| std::future::pending());
+        let factory = service_fn(move |()| ready(Ok::<_, Infallible>(Transport::new(service))));
+        let node = test_node(factory, 1, "stalled".into());
+        let start = tokio::time::Instant::now();
+
+        let result = node.oneshot(Sync::default()).await;
+
+        assert!(result.is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn request_timeout_releases_capacity_and_does_not_include_queue_time() {
         let responses = std::sync::Arc::new(std::sync::Mutex::new([SLOW, FAST].into_iter()));
         let service = service_fn(move |_: Sync| {
@@ -363,6 +376,21 @@ mod tests {
         let routes = tokio::try_join!(biased; request(), request(), request()).unwrap();
 
         assert_eq!(routes, (FAST, FAST, SLOW));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_pool_drains_the_queue_as_each_node_releases_capacity() {
+        let pool = Balance::new(Router::new(warmed_nodes(1).await));
+        let requests = (0..32)
+            .map(|_| pool.clone().oneshot(Sync::default()))
+            .collect::<stream::FuturesUnordered<_>>();
+        let start = tokio::time::Instant::now();
+
+        let responses = requests.try_collect::<Vec<_>>().await.unwrap();
+
+        assert_eq!(responses.len(), 32);
+        assert!(responses.contains(&FAST) && responses.contains(&SLOW));
+        assert!(start.elapsed() < FAST * 32);
     }
 
     #[tokio::test(start_paused = true)]

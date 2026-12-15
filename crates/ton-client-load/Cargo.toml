@@ -5,6 +5,27 @@ edition = "2024"
 rust-version.workspace = true
 publish = false
 
+[lib]
+bench = false
+
+[[bench]]
+name = "pool"
+harness = false
+
+[[bench]]
+name = "p2c"
+harness = false
+
+[[bench]]
+name = "docker"
+harness = false
+required-features = ["docker"]
+
+[features]
+docker = ["dep:testcontainers-ton"]
+adnl = ["docker", "dep:ton-liteserver-client"]
+tonlibjson = ["docker", "dep:tonlibjson-client"]
+
 [dependencies]
 anyhow = "1"
 rustix = { version = "1", features = ["time"] }
@@ -12,4 +33,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ton-client = { path = "../ton-client" }
 ton-config = { path = "../ton-config" }
 ton-tower = { path = "../ton-tower" }
+testcontainers-ton = { path = "../testcontainers-ton", optional = true }
+ton-liteserver-client = { path = "../ton-liteserver-client", optional = true }
+tonlibjson-client = { path = "../tonlibjson-client", optional = true }
 tower = { version = "0.5.3", features = ["full"] }

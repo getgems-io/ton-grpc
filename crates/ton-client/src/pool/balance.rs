@@ -1,7 +1,6 @@
 use super::discover::{DiscoveredNodes, Nodes};
-use crate::route::{Error, Routed, Router, ToRoute};
+use crate::route::{Candidates, Error, Routed, Router, ToRoute};
 use futures::future::{BoxFuture, select_all};
-use std::fmt::Debug;
 use std::future::{pending, poll_fn};
 use std::hash::Hash;
 use std::pin::Pin;
@@ -11,8 +10,7 @@ use tokio::sync::futures::OwnedNotified;
 use tokio::time::{Instant, Sleep, sleep, timeout_at};
 use ton_tower::IntoRequest;
 use ton_tower::service::timeout::RouteTimeout;
-use tower::balance::p2c::Balance as P2cBalance;
-use tower::discover::{Discover, ServiceList};
+use tower::discover::Discover;
 use tower::load::Load;
 use tower::{BoxError, Service};
 
@@ -81,7 +79,6 @@ where
         + Send
         + Sync
         + 'static,
-    S::Metric: Debug,
 {
     type Response = S::Response;
     type Error = BoxError;
@@ -120,8 +117,8 @@ where
             let mut changes = Vec::<Pin<Box<OwnedNotified>>>::new();
             let mut subscribed = false;
             loop {
-                let services = match selected {
-                    Ok(Some(services)) => Some(services),
+                let candidates = match selected {
+                    Ok(Some(candidates)) => Some(candidates),
                     Ok(None) => {
                         router.nodes.changed().await.ok_or(Error::RouteUnknown)?;
                         selected = router.candidates(route);
@@ -137,7 +134,7 @@ where
                     biased;
                     Some(()) = router.nodes.changed() => {}
                     _ = async { select_all(&mut changes).await }, if !changes.is_empty() => {}
-                    ready = ready_balance(services) => return Ok(ready?.call(request)),
+                    ready = pick_ready(candidates) => return Ok(ready?.call(request)),
                     // On the fast path no subscriptions or extra snapshots are needed.
                     _ = std::future::ready(()), if !subscribed => {}
                 }
@@ -157,31 +154,56 @@ where
             let response = timeout_at(deadline, dispatch)
                 .await
                 .map_err(|_| RouteTimeout)??;
-            response.await
+            response.await.map_err(Into::into)
         })
     }
 }
 
-async fn ready_balance<S, R>(
-    services: Option<Vec<S>>,
-) -> Result<P2cBalance<ServiceList<Vec<S>>, R>, BoxError>
+async fn pick_ready<S, R>(candidates: Option<Candidates<S>>) -> Result<S, BoxError>
 where
-    S: Service<R, Error: Into<BoxError>> + Load,
-    S::Metric: Debug,
+    S: Service<R> + Load + Clone,
 {
-    let Some(services) = services else {
-        // A known block is still syncing. Only a registry or discovery update
-        // can make it routable.
+    let Some(mut candidates) = candidates else {
+        // Wait for a registry or discovery change while a known block syncs.
         return pending().await;
     };
-    let mut p2c = P2cBalance::new(ServiceList::new(services));
-    poll_fn(|cx| match p2c.poll_ready(cx) {
-        // Tower evicts failed endpoints. A fixed list cannot replenish itself.
-        Poll::Pending if p2c.is_empty() => Poll::Ready(Err(Error::RouteNotAvailable.into())),
-        result => result,
+    let mut waiting = Vec::new();
+    poll_fn(|cx| {
+        let mut first: Option<S> = None;
+        // The first two ready nodes in a random permutation are a uniform
+        // P2C sample. Keep pending handles across wakes to retain their permits.
+        let mut remaining = waiting.len();
+        loop {
+            let mut node = if remaining > 0 {
+                remaining -= 1;
+                waiting.swap_remove(remaining)
+            } else if let Some(node) = candidates.draw() {
+                node
+            } else {
+                break;
+            };
+            match node.poll_ready(cx) {
+                Poll::Pending => waiting.push(node),
+                Poll::Ready(Err(_)) => continue,
+                Poll::Ready(Ok(())) => {
+                    if let Some(other) = first {
+                        return Poll::Ready(Ok(if other.load() <= node.load() {
+                            other
+                        } else {
+                            node
+                        }));
+                    }
+                    first = Some(node);
+                }
+            }
+        }
+        match first {
+            Some(node) => Poll::Ready(Ok(node)),
+            None if waiting.is_empty() => Poll::Ready(Err(Error::RouteNotAvailable.into())),
+            None => Poll::Pending,
+        }
     })
-    .await?;
-    Ok(p2c)
+    .await
 }
 
 #[cfg(test)]
@@ -198,8 +220,60 @@ mod tests {
     use ton_tower::request::GetMasterchainInfo;
     use ton_tower::service::retry::RetryPolicy;
     use tower::ServiceExt;
-    use tower::discover::Change;
+    use tower::discover::{Change, ServiceList};
     use tower::retry::{Retry, budget::TpsBudget};
+
+    #[tokio::test]
+    async fn p2c_only_clones_and_reserves_two_distinct_ready_nodes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cloned = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(AtomicUsize::new(0));
+        let nodes: Vec<_> = (0_usize..8)
+            .map(|id| {
+                let cloned = cloned.clone();
+                let polled = polled.clone();
+                let mut node = MockNode::new();
+                node.expect_last_seqno().return_const(Some(20));
+                node.expect_clone().returning(move || {
+                    cloned.fetch_add(1, Ordering::Relaxed);
+                    let mut service = MockNode::new();
+                    let polled = polled.clone();
+                    service.expect_poll_ready().returning(move |_| {
+                        polled.fetch_or(1 << id, Ordering::Relaxed);
+                        Poll::Ready(Ok(()))
+                    });
+                    service.expect_load().return_const(id);
+                    service.expect_call().returning(|_| ready(Ok("ok")));
+                    service
+                });
+                node
+            })
+            .collect();
+        let pool = Balance::new(Router::new(nodes));
+
+        let response = pool.oneshot(GetMasterchainInfo::default()).await;
+
+        assert_eq!(response.unwrap(), "ok");
+        assert_eq!(polled.load(Ordering::Relaxed).count_ones(), 2);
+        assert_eq!(cloned.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn p2c_finds_a_lone_ready_node_among_pending_and_failed_peers() {
+        let (_, seqno) = watch::channel(20);
+        let pool = Balance::new(Router::new([
+            busy_node(),
+            failing_node(),
+            busy_node(),
+            ready_node("healthy", seqno),
+        ]));
+
+        let result = pool.oneshot(GetMasterchainInfo::default()).await;
+
+        assert_eq!(result.unwrap(), "healthy");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn route_deadline_covers_discovery_and_capacity_without_retrying() {

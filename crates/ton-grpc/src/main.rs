@@ -87,7 +87,7 @@ struct AppArgs {
     #[clap(long, value_parser = parse_duration, default_value = "10s")]
     ton_route_timeout: Duration,
     /// Time allowed for one dispatched node request.
-    #[clap(long, value_parser = parse_duration, default_value = "5s")]
+    #[clap(long, value_parser = parse_duration, default_value = "3s")]
     ton_request_timeout: Duration,
     #[clap(long, value_parser = parse_duration, default_value = "10s")]
     retry_budget_ttl: Duration,
