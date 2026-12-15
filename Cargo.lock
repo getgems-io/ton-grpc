@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "adnl-tcp"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "aes",
  "anyhow",
@@ -3352,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "testcontainers-ton"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "ton-client"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3686,7 +3686,7 @@ dependencies = [
 
 [[package]]
 name = "ton-client-load"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "rustix",
@@ -3714,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "ton-contract"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3762,7 +3762,7 @@ dependencies = [
 
 [[package]]
 name = "ton-grpc"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3794,7 +3794,7 @@ dependencies = [
 
 [[package]]
 name = "ton-liteserver-client"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "adnl-tcp",
  "anyhow",
@@ -3831,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "ton-tower"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -3968,7 +3968,7 @@ dependencies = [
 
 [[package]]
 name = "tonlibjson-client"
-version = "0.25.3"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
