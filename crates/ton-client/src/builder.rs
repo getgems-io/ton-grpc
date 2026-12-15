@@ -1,6 +1,6 @@
 use crate::{
     Client, RoutedClient, TonService,
-    pool::{Balance, LiteServerDiscoverHandle},
+    pool::{Balance, DiscoveredNodes, LiteServerDiscoverHandle},
 };
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use std::{future::ready, path::PathBuf, time::Duration};
@@ -211,6 +211,7 @@ impl<F> TonClientBuilder<F> {
             Change::Remove(id) => Change::Remove(id),
         });
 
+        let nodes = DiscoveredNodes::with_initializer(nodes, RoutedClient::poll_initialized);
         let svc = ServiceBuilder::new()
             .layer_fn(Client::new)
             .layer(ErrorLayer)
@@ -226,7 +227,7 @@ impl<F> TonClientBuilder<F> {
                     self.retry_max_delay,
                 ))
             }))
-            .service(Balance::new(nodes));
+            .service(Balance::from_nodes(nodes));
 
         Ok(svc)
     }
@@ -253,12 +254,12 @@ pub fn read_ton_config_from_url_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BlockCriteria, Routed};
+    use crate::{BlockCriteria, Routed, Router};
     use std::convert::Infallible;
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
     use ton_tower::request::Sync;
-    use tower::{ServiceExt, discover::ServiceList, service_fn, util::BoxService};
+    use tower::{ServiceExt, service_fn, util::BoxService};
 
     const FAST: Duration = Duration::from_millis(100);
     const SLOW: Duration = Duration::from_millis(250);
@@ -292,7 +293,7 @@ mod tests {
         let [fast, slow] = warmed_nodes(1).await;
         let (tx, rx) = mpsc::channel(1);
         let discover = ReceiverStream::new(rx).take(3).map(Ok::<_, Infallible>);
-        let mut pool = Balance::new(discover);
+        let mut pool = Balance::from_discovery(discover);
         let other = pool.clone();
         tx.send(Change::Insert(1, fast)).await.unwrap();
         ServiceExt::<Sync>::ready(&mut pool).await.unwrap();
@@ -322,7 +323,8 @@ mod tests {
         let client = Reconnect::new(factory, ()).map_err(|_| unreachable!());
         let node = test_node(BoxService::new(client), 256, "one".into());
         let (tx, rx) = mpsc::channel(1);
-        let pool = Balance::new(ReceiverStream::new(rx).take(1).map(Ok::<_, Infallible>));
+        let pool =
+            Balance::from_discovery(ReceiverStream::new(rx).take(1).map(Ok::<_, Infallible>));
         tx.send(Change::Insert(1, node)).await.unwrap();
         tx.closed().await;
         let mut waiting = [pool.clone(), pool]
@@ -360,7 +362,7 @@ mod tests {
     }
 
     async fn warmed_pool() -> Balance<Node> {
-        Balance::new(ServiceList::new(warmed_nodes(256).await))
+        Balance::new(Router::new(warmed_nodes(256).await))
     }
 
     async fn warmed_nodes(limit: usize) -> [Node; 2] {

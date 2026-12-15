@@ -2,9 +2,13 @@ use crate::RequestHandler;
 use crate::algo::binary_search::{BinarySearch, BlockAvailability};
 use crate::route::discover::last_block::LastBlockDiscoverActorHandle;
 use crate::route::registry::Registry;
+use futures::FutureExt;
+use futures::channel::oneshot;
+use futures::future::Shared;
 use futures::never::Never;
 use std::borrow::BorrowMut;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::time::{MissedTickBehavior, interval};
 use ton_tower::actor::{AbortOnDropHandle, Actor};
@@ -14,6 +18,7 @@ use tower::ServiceExt;
 
 #[derive(Clone)]
 pub struct FirstBlockDiscoverActorHandle {
+    initialized: Option<Shared<oneshot::Receiver<()>>>,
     _handle: Arc<AbortOnDropHandle<Never>>,
 }
 
@@ -32,11 +37,29 @@ impl FirstBlockDiscoverActorHandle {
             + Send
             + 'static,
     {
-        let handle = FirstBlockDiscover::new(id, registry, client, rx).spawn_cancellable();
+        let (tx, rx_ready) = oneshot::channel();
+        let handle = FirstBlockDiscover {
+            id,
+            registry,
+            client,
+            rx,
+            current: None,
+            initialized: Some(tx),
+        }
+        .spawn_cancellable();
 
         Self {
+            initialized: Some(rx_ready.shared()),
             _handle: Arc::new(handle),
         }
+    }
+
+    pub fn poll_initialized(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(ready) = &mut self.initialized {
+            std::task::ready!(ready.poll_unpin(cx)).expect("first block actor stopped");
+            self.initialized = None;
+        }
+        Poll::Ready(())
     }
 }
 
@@ -46,6 +69,7 @@ struct FirstBlockDiscover<S> {
     registry: Arc<Registry>,
     rx: LastBlockDiscoverActorHandle,
     current: Option<BlockHeader>,
+    initialized: Option<oneshot::Sender<()>>,
 }
 
 impl<S> Actor for FirstBlockDiscover<S>
@@ -77,6 +101,9 @@ where
 
             if let Ok(Some(mfb)) = self.next(start).await {
                 self.current.replace(mfb);
+                if let Some(tx) = self.initialized.take() {
+                    let _ = tx.send(());
+                }
             }
         }
     }
@@ -91,21 +118,6 @@ where
         + Send
         + 'static,
 {
-    fn new(
-        id: String,
-        registry: Arc<Registry>,
-        client: S,
-        rx: LastBlockDiscoverActorHandle,
-    ) -> Self {
-        Self {
-            id,
-            client,
-            registry,
-            rx,
-            current: None,
-        }
-    }
-
     async fn next(&mut self, start: BlockIdExt) -> anyhow::Result<Option<BlockHeader>> {
         if let Some(ref mfb) = self.current {
             let probe = self

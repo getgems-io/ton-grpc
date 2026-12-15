@@ -44,6 +44,8 @@ pub trait Routed {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Discovery(std::sync::Arc<dyn std::error::Error + Send + Sync>),
     #[error("route is not available at this moment")]
     RouteNotAvailable,
     #[error("route is unknown")]
@@ -103,6 +105,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ton_tower::response::BlockHeader;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct StubRouted {
@@ -232,5 +235,36 @@ mod tests {
                 last_seqno: Some(100),
             }]
         );
+    }
+
+    pub(super) fn header(seqno: i32) -> BlockHeader {
+        let start_lt = i64::from(seqno) * 10;
+        BlockHeader {
+            id: BlockIdExt {
+                workchain: -1,
+                shard: i64::MIN,
+                seqno,
+                root_hash: String::new(),
+                file_hash: String::new(),
+            },
+            start_lt,
+            end_lt: start_lt + 9,
+            global_id: 0,
+            version: 0,
+            flags: 0,
+            after_merge: false,
+            after_split: false,
+            before_split: false,
+            want_merge: false,
+            want_split: false,
+            validator_list_hash_short: 0,
+            catchain_seqno: 0,
+            min_ref_mc_seqno: 0,
+            is_key_block: false,
+            prev_key_block_seqno: 0,
+            gen_utime: 0,
+            vert_seqno: 0,
+            prev_blocks: Vec::new(),
+        }
     }
 }
