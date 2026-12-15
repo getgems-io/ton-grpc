@@ -29,10 +29,9 @@ const SLOW: ServerMode = ServerMode::CpuLimited {
 };
 
 pub struct LocalLiteServer {
-    #[allow(unused)]
-    genesis: Arc<ContainerAsync<Genesis>>,
-    #[allow(unused)]
     liteserver: ContainerAsync<LiteServerImage>,
+    // Drop the server before releasing the shared chain.
+    _genesis: Arc<ContainerAsync<Genesis>>,
     server_key: ServerKey,
     addr: SocketAddrV4,
     config: TonConfig,
@@ -140,17 +139,17 @@ impl LocalLiteServer {
         let liteserver = request.start().await?;
         let port = liteserver.get_host_port_ipv4(30004).await?;
 
+        let key = "Wha42OjSNvDaHOjhZhUZu0zW/+wu/+PaltND/a0FbuI=".to_owned();
         let server_key: ServerKey = base64::engine::general_purpose::STANDARD
-            .decode("Wha42OjSNvDaHOjhZhUZu0zW/+wu/+PaltND/a0FbuI=")?
+            .decode(&key)?
             .as_slice()
             .try_into()?;
 
         let addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port);
-        let key = base64::engine::general_purpose::STANDARD.encode(server_key);
 
         Ok(Self {
-            genesis,
             liteserver,
+            _genesis: genesis,
             server_key,
             addr,
             config: config.with_liteserver(LiteServer::new(LiteServerId { key }, addr)),

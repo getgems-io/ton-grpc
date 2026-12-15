@@ -5,54 +5,34 @@ layer: 'tool'
 tasks:
   bench:
     command: 'cargo bench --offline'
-    options:
+    options: &benchmark
       cache: false
       runInCI: false
 
   bench-pool:
     command: 'cargo bench --offline --bench pool'
-    options:
-      cache: false
-      runInCI: false
+    options: *benchmark
 
   bench-p2c:
     command: 'cargo bench --offline --bench p2c'
-    options:
-      cache: false
-      runInCI: false
+    options: *benchmark
 
   load-docker-tonlibjson:
     command: 'cargo bench --offline --bench docker --features tonlibjson -- trio'
-    options:
-      cache: false
-      runInCI: false
+    options: *benchmark
 
   load-docker-trio:
     command: 'cargo bench --offline --bench docker --features adnl -- trio'
-    options:
-      cache: false
-      runInCI: false
+    options: *benchmark
 
   load-docker-asymmetric:
     command: 'cargo bench --offline --bench docker --features adnl -- asymmetric'
-    options:
-      cache: false
-      runInCI: false
+    options: *benchmark
 
   load-docker-pair:
     command: 'cargo bench --offline --bench docker --features adnl -- pair'
-    options:
-      cache: false
-      runInCI: false
+    options: *benchmark
 
   load-docker:
     command: 'cargo bench --offline --bench docker --features adnl -- single'
-    options:
-      cache: false
-      runInCI: false
-
-  load:
-    command: 'cargo bench --offline --bench pool --bench p2c'
-    options:
-      cache: false
-      runInCI: false
+    options: *benchmark

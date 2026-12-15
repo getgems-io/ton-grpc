@@ -195,6 +195,7 @@ mod tests {
 
         let pending = first.as_mut().poll(&mut Context::from_waker(&one));
         let also_pending = second.as_mut().poll(&mut Context::from_waker(&two));
+        node.registry.upsert_left(&header(1));
         node.registry.upsert_right(&header(1));
         node.registry.upsert_right_end(&header(2).id);
         let self_woke = flags.iter().any(|flag| flag.0.load(Ordering::Relaxed));

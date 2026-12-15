@@ -11,24 +11,19 @@ use ton_liteserver_client::{LiteServerAdapter as Adapter, MakeLiteServerAdapter 
 use tonlibjson_client::{MakeTonlibjsonAdapter as MakeAdapter, TonlibjsonAdapter as Adapter};
 use tower::{Service, ServiceExt, service_fn};
 
-const PARALLEL_PER_CLIENT: usize = 4096;
+enum Workload {
+    Standard,
+    Asymmetric,
+}
 
 pub async fn asymmetric_liteservers() -> anyhow::Result<()> {
     let servers = LocalLiteServer::asymmetric_pair().await?;
-
-    let [fast, slow] = asymmetric_load(&servers, ["fast", "slow"]).await?;
-
-    assert!(fast > slow && slow > 0, "fast={fast}, slow={slow}");
-    Ok(())
+    asymmetric_load(&servers, ["fast", "slow"]).await
 }
 
 pub async fn three_liteservers() -> anyhow::Result<()> {
     let servers = LocalLiteServer::asymmetric_trio().await?;
-
-    let [a, b, slow] = asymmetric_load(&servers, ["fast_a", "fast_b", "slow"]).await?;
-
-    assert!(a.min(b) > slow && slow > 0, "fast={a}, {b}, slow={slow}");
-    Ok(())
+    asymmetric_load(&servers, ["fast_a", "fast_b", "slow"]).await
 }
 
 pub async fn two_liteservers() -> anyhow::Result<()> {
@@ -37,12 +32,11 @@ pub async fn two_liteservers() -> anyhow::Result<()> {
 
     // Alternate the order while both servers keep following the same chain.
     for nodes in [1, 2, 2, 1, 1, 2] {
-        let counts = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+        let counts: [_; 2] = std::array::from_fn(|_| Arc::default());
         let client = measured_client(&servers[..nodes], &counts)?;
         println!("LiteServers={nodes}");
-        let calls = docker_scenarios(client, &counts).await?;
+        let calls = run_pool(client, &counts, Workload::Standard).await?;
         println!("parallel Sync attempts per LiteServer: {calls:?}");
-        assert!(calls.iter().sum::<u64>() >= (PARALLEL_PER_CLIENT * CLIENTS) as u64);
         if nodes == 2 {
             totals[0] += calls[0];
             totals[1] += calls[1];
@@ -60,7 +54,7 @@ pub async fn liteserver_load() -> anyhow::Result<()> {
     let server = LocalLiteServer::shared_exclusive().await?;
     let client = TonClientBuilder::<MakeAdapter>::from_config(server.config()).build()?;
 
-    docker_scenarios(client, &[]).await?;
+    run_pool(client, &[], Workload::Standard).await?;
 
     Ok(())
 }
@@ -68,7 +62,7 @@ pub async fn liteserver_load() -> anyhow::Result<()> {
 async fn asymmetric_load<const N: usize>(
     servers: &[LocalLiteServer; N],
     names: [&str; N],
-) -> anyhow::Result<[u64; N]> {
+) -> anyhow::Result<()> {
     println!("adapter: {}", std::any::type_name::<Adapter>());
     println!("{CSV_HEADER}");
     let mut rates = [0.0; N];
@@ -81,36 +75,17 @@ async fn asymmetric_load<const N: usize>(
         "unexpected RPS: {rates:?}"
     );
 
-    let counts: [_; N] = std::array::from_fn(|_| Arc::new(AtomicU64::new(0)));
-    let mut client = measured_client(servers, &counts)?;
-    let first = client.sync().await?;
-    run_scenario(&client, "warmup", 256, CLIENTS, None).await?;
-    let mut totals = [0; N];
+    let counts: [_; N] = std::array::from_fn(|_| Arc::default());
+    let client = measured_client(servers, &counts)?;
     println!("attempt order: {}", names.join(", "));
-    for _ in 0..3 {
-        for (name, count, concurrency, batch) in [
-            ("serial", 4096, 1, None),
-            ("parallel", PARALLEL_PER_CLIENT, CLIENTS, None),
-            ("paced", 2048, CLIENTS, Some(4)),
-        ] {
-            for counter in &counts {
-                counter.store(0, Ordering::Relaxed);
-            }
-            run_scenario(&client, name, count, concurrency, batch).await?;
-            let calls = counts.each_ref().map(|n| n.load(Ordering::Relaxed));
-            println!("{name} attempts: {calls:?}");
-            assert!(calls.iter().sum::<u64>() >= (count * concurrency) as u64);
-            if name == "parallel" {
-                for (total, calls) in totals.iter_mut().zip(calls) {
-                    *total += calls;
-                }
-            }
-        }
-    }
-    let last = client.sync().await?;
-    assert_eq!(last.workchain, -1);
-    assert!(last.seqno >= first.seqno);
-    Ok(totals)
+    let totals = run_pool(client, &counts, Workload::Asymmetric).await?;
+
+    let (slow, fast) = totals.split_last().unwrap();
+    anyhow::ensure!(
+        *slow > 0 && fast.iter().all(|calls| calls > slow),
+        "unexpected parallel attempts for {names:?} (slow last): {totals:?}"
+    );
+    Ok(())
 }
 
 async fn standalone_rps(server: &LocalLiteServer, name: &str) -> anyhow::Result<f64> {
@@ -120,25 +95,50 @@ async fn standalone_rps(server: &LocalLiteServer, name: &str) -> anyhow::Result<
     run_scenario(&client, name, 512, CLIENTS, None).await
 }
 
-async fn docker_scenarios<const N: usize>(
+async fn run_pool<const N: usize>(
     mut client: ton_client::Client<impl ton_client::TonService>,
     counts: &[Arc<AtomicU64>; N],
+    workload: Workload,
 ) -> anyhow::Result<[u64; N]> {
     let first = client.sync().await?;
-    println!("{CSV_HEADER}");
-    run_scenario(&client, "warmup", 64, CLIENTS, None).await?;
-    run_scenario(&client, "serial", 8192, 1, None).await?;
-    for count in counts {
-        count.store(0, Ordering::Relaxed);
-    }
-    run_scenario(&client, "parallel", PARALLEL_PER_CLIENT, CLIENTS, None).await?;
-    let calls = counts.each_ref().map(|n| n.load(Ordering::Relaxed));
-    run_scenario(&client, "paced", 2048, CLIENTS, Some(4)).await?;
-    let last = client.sync().await?;
+    let (warmup, serial, rounds) = match workload {
+        Workload::Standard => {
+            println!("{CSV_HEADER}");
+            (64, 8192, 1)
+        }
+        Workload::Asymmetric => (256, 4096, 3),
+    };
+    run_scenario(&client, "warmup", warmup, CLIENTS, None).await?;
 
+    let measure = async |name: &str, count, concurrency, batch| -> anyhow::Result<[u64; N]> {
+        for counter in counts {
+            counter.store(0, Ordering::Relaxed);
+        }
+        run_scenario(&client, name, count, concurrency, batch).await?;
+        let calls = counts.each_ref().map(|n| n.load(Ordering::Relaxed));
+        if N > 0 {
+            assert!(calls.iter().sum::<u64>() >= (count * concurrency) as u64);
+        }
+        if matches!(workload, Workload::Asymmetric) {
+            println!("{name} attempts: {calls:?}");
+        }
+        Ok(calls)
+    };
+
+    let mut totals = [0; N];
+    for _ in 0..rounds {
+        measure("serial", serial, 1, None).await?;
+        let calls = measure("parallel", 4096, CLIENTS, None).await?;
+        measure("paced", 2048, CLIENTS, Some(4)).await?;
+        for (total, calls) in totals.iter_mut().zip(calls) {
+            *total += calls;
+        }
+    }
+
+    let last = client.sync().await?;
     assert_eq!(last.workchain, -1);
     assert!(last.seqno >= first.seqno);
-    Ok(calls)
+    Ok(totals)
 }
 
 fn measured_client(
