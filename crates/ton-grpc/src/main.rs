@@ -122,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn serve<F>(args: AppArgs, factory: F) -> anyhow::Result<()>
 where
-    F: Service<TonConfig, Response: TonService, Error: Send + Sync, Future: Send + Unpin>
+    F: Service<TonConfig, Response: TonService, Error: Send + Sync, Future: Send>
         + Clone
         + Send
         + 'static,

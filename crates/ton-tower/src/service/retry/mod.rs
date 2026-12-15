@@ -1,5 +1,6 @@
 mod request;
 
+use super::connection::ConnectError;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use std::sync::Arc;
@@ -59,7 +60,16 @@ where
 
                 None
             }
-            Err(_) => {
+            Err(error) => {
+                // A failed attempt can be routed to another node. Replaying a
+                // cached failure during backoff would hide it behind a timeout.
+                if anyhow::Chain::new(error.as_ref())
+                    .filter_map(|cause| cause.downcast_ref::<ConnectError>())
+                    .any(|connect| !connect.retryable)
+                {
+                    return None;
+                }
+
                 let request_type: &str = std::any::type_name::<T>();
 
                 if self.budget.withdraw() {
