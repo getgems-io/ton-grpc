@@ -77,14 +77,14 @@ struct AppArgs {
 
     #[clap(flatten)]
     ton_config_args: TonConfigArgs,
-    /// Total after initial readiness, including retries and backoff.
+    /// Total including retries and backoff. Initial readiness can take a separate 10s.
     #[clap(long, value_parser = parse_duration, default_value = "10s")]
     ton_timeout: Duration,
     /// Time allowed for one connection attempt.
     #[clap(long, value_parser = parse_duration, default_value = "5s")]
     ton_connect_timeout: Duration,
-    /// Time to discover a node, sync the block and acquire capacity per attempt.
-    #[clap(long, value_parser = parse_duration, default_value = "10s")]
+    /// Time to find a route and acquire node capacity per attempt.
+    #[clap(long, value_parser = parse_duration, default_value = "1500ms")]
     ton_route_timeout: Duration,
     /// Time allowed for one dispatched node request.
     #[clap(long, value_parser = parse_duration, default_value = "3s")]
