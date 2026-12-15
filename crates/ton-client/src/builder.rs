@@ -55,6 +55,7 @@ pub struct TonClientBuilder<F> {
     factory: F,
     config_source: ConfigSource,
     timeout: Duration,
+    ready_timeout: Duration,
     connect_timeout: Duration,
     request_timeout: Duration,
     ewma_default_rtt: Duration,
@@ -102,6 +103,7 @@ impl<F> TonClientBuilder<F> {
             factory,
             config_source,
             timeout: Duration::from_secs(10),
+            ready_timeout: crate::pool::DEFAULT_READY_TIMEOUT,
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(3),
             ewma_default_rtt: Duration::from_millis(70),
@@ -155,6 +157,12 @@ impl<F> TonClientBuilder<F> {
         self
     }
 
+    /// Time to discover and initialize the first routable node (default 10s).
+    pub fn set_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.ready_timeout = timeout;
+        self
+    }
+
     /// One factory call, excluding reconnect rate limiting (default 5s).
     pub fn set_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
@@ -168,7 +176,7 @@ impl<F> TonClientBuilder<F> {
     }
 
     /// Overall call after initial readiness, including routing, queueing, retries
-    /// and backoff (default 10s). The first node has a separate 10s readiness limit.
+    /// and backoff (default 10s). The first node has a separate readiness limit.
     pub fn set_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -252,7 +260,7 @@ impl<F> TonClientBuilder<F> {
                     self.retry_max_delay,
                 ))
             }))
-            .service(Balance::from_nodes(nodes));
+            .service(Balance::from_nodes(nodes).with_ready_timeout(self.ready_timeout));
 
         Ok(svc)
     }
@@ -283,6 +291,7 @@ mod tests {
     use std::convert::Infallible;
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
+    use ton_liteserver_client::adapter::LiteServerAdapter;
     use ton_tower::request::Sync;
     use tower::{ServiceExt, service_fn, util::BoxCloneSyncService};
 
@@ -290,17 +299,28 @@ mod tests {
     const SLOW: Duration = Duration::from_millis(250);
 
     #[tokio::test(start_paused = true)]
-    async fn a_stalled_connection_times_out_during_initial_readiness() {
-        use ton_liteserver_client::adapter::LiteServerAdapter;
+    async fn cloned_client_uses_the_configured_readiness_timeout() {
+        let limit = Duration::from_secs(30);
+        let client = stalled_client_builder()
+            .set_connect_timeout(Duration::from_secs(60))
+            .set_ready_timeout(limit)
+            .set_timeout(FAST)
+            .build()
+            .unwrap();
+        let start = tokio::time::Instant::now();
 
-        let config = single_server_config();
-        let factory =
-            service_fn(|_: TonConfig| std::future::pending::<anyhow::Result<LiteServerAdapter>>());
-        let mut client =
-            TonClientBuilder::with_factory_and_source(factory, ConfigSource::Config { config })
-                .set_connect_timeout(FAST)
-                .build()
-                .unwrap();
+        let result = client.clone().wait_ready().await;
+
+        assert!(result.is_err());
+        assert_eq!(start.elapsed(), limit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_connection_times_out_during_initial_readiness() {
+        let mut client = stalled_client_builder()
+            .set_connect_timeout(FAST)
+            .build()
+            .unwrap();
         let start = tokio::time::Instant::now();
 
         let error = client.wait_ready().await.unwrap_err();
@@ -527,8 +547,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_ready_reports_the_initial_connection_failure_to_all_clones() {
-        use ton_liteserver_client::adapter::LiteServerAdapter;
-
         let config = single_server_config();
         let factory = service_fn(|_: TonConfig| {
             ready(Err::<LiteServerAdapter, _>(std::io::Error::from(
@@ -546,6 +564,15 @@ mod tests {
         for result in [first, second] {
             assert!(result.unwrap_err().root_cause().is::<std::io::Error>());
         }
+    }
+
+    fn stalled_client_builder() -> TonClientBuilder<
+        impl Service<TonConfig, Response = LiteServerAdapter, Error = anyhow::Error, Future: Send>
+        + Clone,
+    > {
+        let factory = service_fn(|_: TonConfig| std::future::pending());
+        let config = single_server_config();
+        TonClientBuilder::with_factory_and_source(factory, ConfigSource::Config { config })
     }
 
     fn single_server_config() -> TonConfig {

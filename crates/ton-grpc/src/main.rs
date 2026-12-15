@@ -1,3 +1,4 @@
+use anyhow::Context;
 use clap::{Args, Parser, ValueEnum};
 use humantime::parse_duration;
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -77,7 +78,10 @@ struct AppArgs {
 
     #[clap(flatten)]
     ton_config_args: TonConfigArgs,
-    /// Total including routing, queueing, retries and backoff. Initial readiness can take a separate 10s.
+    /// Time to initialize the first node (5m for testnet tonlibjson, 10s otherwise).
+    #[clap(long, value_parser = parse_duration)]
+    ton_ready_timeout: Option<Duration>,
+    /// Total after readiness, including routing, queueing, retries and backoff.
     #[clap(long, value_parser = parse_duration, default_value = "10s")]
     ton_timeout: Duration,
     /// Time allowed for one connection attempt.
@@ -143,7 +147,15 @@ where
     }
     tracing::info!("Client implementation: {:?}", &args.client);
 
+    let ready_timeout = args.ton_ready_timeout.unwrap_or_else(|| {
+        if cfg!(feature = "testnet") && args.client == ClientImpl::Tonlibjson {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(10)
+        }
+    });
     let mut client = TonClientBuilder::<F>::with_factory_and_source(factory, config_source)
+        .set_ready_timeout(ready_timeout)
         .set_timeout(args.ton_timeout)
         .set_connect_timeout(args.ton_connect_timeout)
         .set_request_timeout(args.ton_request_timeout)
@@ -156,7 +168,11 @@ where
         .set_ewma_decay(args.ewma_decay)
         .build()?;
 
-    client.wait_ready().await?;
+    tracing::info!(?ready_timeout, "Waiting for the first TON node");
+    client
+        .wait_ready()
+        .await
+        .context("TON client failed to initialize")?;
     tracing::info!("Ton Client is ready");
 
     let reflection = tonic_reflection::server::Builder::configure()

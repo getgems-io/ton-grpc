@@ -14,12 +14,13 @@ use tower::load::Load;
 use tower::timeout::error::Elapsed;
 use tower::{BoxError, Service};
 
-const INITIAL_READY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// With discovery, readiness waits up to 10s for the first nonempty pool.
+/// With discovery, readiness waits for the first nonempty pool (default 10s).
 /// The caller's timeout covers routing and waiting for capacity after readiness.
 pub struct Balance<S> {
     router: Router<S>,
+    ready_timeout: Duration,
     waiting: Option<Pin<Box<Sleep>>>,
 }
 
@@ -27,6 +28,7 @@ impl<S: Clone> Clone for Balance<S> {
     fn clone(&self) -> Self {
         Self {
             router: self.router.clone(),
+            ready_timeout: self.ready_timeout,
             waiting: None,
         }
     }
@@ -41,6 +43,7 @@ impl<S> Balance<S> {
         );
         Self {
             router,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
             waiting: None,
         }
     }
@@ -49,6 +52,11 @@ impl<S> Balance<S> {
         Self::new(Router {
             nodes: Nodes::Live(nodes),
         })
+    }
+
+    pub(crate) fn with_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.ready_timeout = timeout;
+        self
     }
 }
 
@@ -82,7 +90,7 @@ where
             Poll::Pending => {
                 let timer = self
                     .waiting
-                    .get_or_insert_with(|| Box::pin(sleep(INITIAL_READY_TIMEOUT)));
+                    .get_or_insert_with(|| Box::pin(sleep(self.ready_timeout)));
                 std::task::ready!(timer.as_mut().poll(cx));
                 self.waiting = None;
                 Poll::Ready(Err(Elapsed::new().into()))
