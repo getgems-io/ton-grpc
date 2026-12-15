@@ -80,7 +80,7 @@ impl Drop for InFlight {
 #[pin_project]
 pub struct ResponseFuture<T> {
     #[pin]
-    inner: T,
+    inner: Option<T>,
     inflight: Option<InFlight>,
 }
 
@@ -89,7 +89,7 @@ impl<T> ResponseFuture<T> {
         inflight.increment(1);
 
         Self {
-            inner,
+            inner: Some(inner),
             inflight: Some(InFlight(inflight)),
         }
     }
@@ -102,8 +102,14 @@ where
     type Output = Result<T, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        let result = ready!(this.inner.poll(cx));
+        let mut this = self.project();
+        let future = this
+            .inner
+            .as_mut()
+            .as_pin_mut()
+            .expect("polled after completion");
+        let result = ready!(future.poll(cx));
+        this.inner.set(None);
         this.inflight.take();
         Poll::Ready(result)
     }
@@ -117,6 +123,19 @@ mod tests {
     use std::future::ready;
     use tower::load::Constant;
     use tower::{ServiceExt, service_fn};
+
+    #[tokio::test]
+    async fn completed_response_releases_capacity_before_the_future_is_dropped() {
+        let inner = service_fn(|()| ready(Ok::<_, Infallible>(())));
+        let limited = tower::limit::ConcurrencyLimit::new(inner, 1);
+        let mut service = ConcurrencyMetric::new(limited, "node".into());
+        let mut completed = service.ready().await.unwrap().call(());
+
+        (&mut completed).await.unwrap();
+        let next = futures::poll!(service.clone().oneshot(()));
+
+        assert!(next.is_ready());
+    }
 
     #[test]
     fn forwards_the_inner_load() {

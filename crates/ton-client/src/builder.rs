@@ -7,34 +7,26 @@ use std::{future::ready, path::PathBuf, time::Duration};
 use tokio::time::{Interval, MissedTickBehavior};
 use tokio_stream::wrappers::IntervalStream;
 use ton_config::{TonConfig, default_ton_config_url, load_ton_config, read_ton_config};
-use ton_tower::{
-    request::GetMasterchainInfo,
-    service::{
-        error::{ErrorLayer, ErrorService},
-        metric::ConcurrencyMetric,
-        reconnect::Reconnect,
-        retry::RetryPolicy,
-        shared::{SharedLayer, SharedService},
-        timeout::{Timeout, TimeoutLayer},
-    },
+use ton_tower::service::{
+    connection::ConnectionManager,
+    error::{ErrorLayer, ErrorService},
+    metric::ConcurrencyMetric,
+    retry::RetryPolicy,
+    timeout::{Timeout, TimeoutLayer},
 };
 use tower::{
     Service, ServiceBuilder,
     discover::Change,
-    limit::{ConcurrencyLimit, ConcurrencyLimitLayer, RateLimit},
-    load::{CompleteOnResponse, PeakEwma, PeakEwmaDiscover},
+    limit::{ConcurrencyLimit, ConcurrencyLimitLayer},
     retry::{Retry, RetryLayer, budget::TpsBudget},
     util::Either,
 };
 use url::Url;
 
-type ReconnectingClient<F> = Reconnect<RateLimit<F>, TonConfig>;
+type NodeConnection<F> = ConnectionManager<<F as Service<TonConfig>>::Response>;
 
-type PoolNode<F> = RoutedClient<
-    ConcurrencyMetric<
-        ConcurrencyLimit<SharedService<ErrorService<Timeout<PeakEwma<ReconnectingClient<F>>>>>>,
-    >,
->;
+type PoolNode<F> =
+    RoutedClient<ConcurrencyMetric<ConcurrencyLimit<ErrorService<Timeout<NodeConnection<F>>>>>>;
 
 type PoolBalance<F> = Balance<PoolNode<F>>;
 
@@ -155,7 +147,7 @@ impl<F> TonClientBuilder<F> {
 
     pub fn build(self) -> anyhow::Result<Client<PoolTransport<F>>>
     where
-        F: Service<TonConfig, Response: TonService, Error: Send + Sync, Future: Send + Unpin>
+        F: Service<TonConfig, Response: TonService, Error: Send + Sync, Future: Send>
             + Clone
             + Send
             + 'static,
@@ -178,40 +170,39 @@ impl<F> TonClientBuilder<F> {
             }
         };
         let factory = self.factory;
-        let client_discover = lite_server_discover.map_ok(move |change| match change {
+        let nodes = lite_server_discover.map_ok(move |change| match change {
             Change::Insert(id, config) => {
                 let limited = ServiceBuilder::new()
                     .rate_limit(1, Duration::from_secs(60))
                     .service(factory.clone());
-                Change::Insert(id, Reconnect::new(limited, config))
-            }
-            Change::Remove(id) => Change::Remove(id),
-        });
-
-        let ewma_discover = PeakEwmaDiscover::new::<GetMasterchainInfo>(
-            client_discover,
-            self.ewma_default_rtt,
-            self.ewma_decay,
-            CompleteOnResponse::default(),
-        );
-
-        let nodes = ewma_discover.map_ok(|change| match change {
-            Change::Insert(id, client) => {
+                let client =
+                    ConnectionManager::new(limited, config, self.ewma_default_rtt, self.ewma_decay);
                 let svc = ServiceBuilder::new()
                     .layer_fn(|svc| RoutedClient::new(id.to_string(), svc))
                     .layer_fn(|svc| ConcurrencyMetric::new(svc, id.to_string()))
                     .layer(ConcurrencyLimitLayer::new(256))
-                    .layer(SharedLayer)
                     .layer(ErrorLayer)
                     .layer(TimeoutLayer::new(Duration::from_secs(5)))
-                    .service(client);
+                    .service(client.clone());
 
-                Change::Insert(id, svc)
+                Change::Insert(id, (svc, client))
             }
             Change::Remove(id) => Change::Remove(id),
         });
 
-        let nodes = DiscoveredNodes::with_initializer(nodes, RoutedClient::poll_initialized);
+        let nodes = DiscoveredNodes::with_initializer(
+            nodes,
+            |(node, connection), cx| {
+                let initialized = node.poll_initialized(cx);
+                if initialized.is_pending()
+                    && let Some(error) = connection.poll_connection_error(cx)
+                {
+                    return Err(std::sync::Arc::new(error));
+                }
+                Ok(initialized)
+            },
+            |(node, _)| node,
+        );
         let svc = ServiceBuilder::new()
             .layer_fn(Client::new)
             .layer(ErrorLayer)
@@ -259,7 +250,7 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
     use ton_tower::request::Sync;
-    use tower::{ServiceExt, service_fn, util::BoxService};
+    use tower::{ServiceExt, service_fn, util::BoxCloneSyncService};
 
     const FAST: Duration = Duration::from_millis(100);
     const SLOW: Duration = Duration::from_millis(250);
@@ -320,8 +311,7 @@ mod tests {
         let (connect, connecting) = tokio::sync::oneshot::channel();
         let mut connecting = Some(connecting);
         let factory = service_fn(move |()| connecting.take().unwrap());
-        let client = Reconnect::new(factory, ()).map_err(|_| unreachable!());
-        let node = test_node(BoxService::new(client), 256, "one".into());
+        let node = test_node(factory, 256, "one".into());
         let (tx, rx) = mpsc::channel(1);
         let pool =
             Balance::from_discovery(ReceiverStream::new(rx).take(1).map(Ok::<_, Infallible>));
@@ -333,19 +323,78 @@ mod tests {
             .collect::<stream::FuturesUnordered<_>>();
         let pending = futures::poll!(waiting.next());
 
-        let connected = connect.send(service_fn(|_: Sync| ready(Ok::<_, Infallible>(FAST))));
-        let first = futures::poll!(waiting.next());
-        let second = futures::poll!(waiting.next());
+        let connected = connect.send(Transport::new(service_fn(|_: Sync| ready(Ok(FAST)))));
+        let responses = waiting.map(Result::unwrap).collect::<Vec<_>>().await;
 
         assert!(pending.is_pending());
         assert!(connected.is_ok());
-        assert!(matches!(first, std::task::Poll::Ready(Some(Ok(FAST)))));
-        assert!(matches!(second, std::task::Poll::Ready(Some(Ok(FAST)))));
+        assert_eq!(responses, [FAST, FAST]);
     }
 
-    type Node = ConcurrencyMetric<
-        ConcurrencyLimit<SharedService<PeakEwma<BoxService<Sync, Duration, Infallible>>>>,
-    >;
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_reconnect_keeps_the_cause_through_pool_retries() {
+        let factory = ServiceBuilder::new()
+            .rate_limit(1, Duration::from_secs(60))
+            .service(service_fn(|()| {
+                ready(Err::<Transport, _>(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionRefused,
+                )))
+            }));
+        let node = test_node(factory, 256, "failed".into());
+        let pool = Balance::new(Router::new([node]));
+        let budget = TpsBudget::new(Duration::from_secs(10), 10, 0.1);
+        let retry = Retry::new(RetryPolicy::new(budget, 1, Duration::from_secs(1)), pool);
+        let client = ErrorService::new(Timeout::new(retry, Duration::from_secs(10)));
+
+        let error = client.oneshot(Sync::default()).await.unwrap_err();
+
+        assert!(error.root_cause().is::<std::io::Error>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn p2c_prefers_a_connected_peer_over_a_cached_failure() {
+        let [_, slow] = warmed_nodes(256).await;
+        let factory = service_fn(|()| ready(Err::<Transport, _>(anyhow::anyhow!("offline"))));
+        let mut failed = test_node(factory, 256, "failed".into());
+        failed.ready().await.unwrap();
+        let pool = Balance::new(Router::new([failed, slow]));
+
+        let response = pool.oneshot(Sync::default()).await;
+
+        assert_eq!(response.unwrap(), SLOW);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_ready_reports_the_initial_connection_failure_to_all_clones() {
+        use ton_config::{LiteServer, LiteServerId};
+        use ton_liteserver_client::adapter::LiteServerAdapter;
+
+        let server = LiteServer::new(
+            LiteServerId { key: "test".into() },
+            "127.0.0.1:1".parse().unwrap(),
+        );
+        let config = TonConfig::default().with_liteserver(server);
+        let factory = service_fn(|_: TonConfig| {
+            ready(Err::<LiteServerAdapter, _>(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused,
+            )))
+        });
+        let mut client =
+            TonClientBuilder::with_factory_and_source(factory, ConfigSource::Config { config })
+                .build()
+                .unwrap();
+        let mut other = client.clone();
+
+        let (first, second) = tokio::join!(client.wait_ready(), other.wait_ready());
+
+        for result in [first, second] {
+            assert!(result.unwrap_err().root_cause().is::<std::io::Error>());
+        }
+    }
+
+    type Transport = BoxCloneSyncService<Sync, Duration, Infallible>;
+    type Node =
+        ConcurrencyMetric<ConcurrencyLimit<ErrorService<Timeout<ConnectionManager<Transport>>>>>;
 
     impl Routed for Node {
         fn contains(&self, _: &i32, _: &BlockCriteria) -> bool {
@@ -371,7 +420,8 @@ mod tests {
                 tokio::time::sleep(latency).await;
                 Ok(latency)
             });
-            test_node(BoxService::new(service), limit, format!("{latency:?}"))
+            let factory = service_fn(move |()| ready(Ok::<_, Infallible>(Transport::new(service))));
+            test_node(factory, limit, format!("{latency:?}"))
         });
         for node in &mut nodes {
             node.oneshot(Sync::default()).await.unwrap();
@@ -379,19 +429,16 @@ mod tests {
         nodes
     }
 
-    fn test_node(
-        service: BoxService<Sync, Duration, Infallible>,
-        limit: usize,
-        id: String,
-    ) -> Node {
+    fn test_node<M>(factory: M, limit: usize, id: String) -> Node
+    where
+        M: Service<(), Response = Transport, Future: Send, Error: Send + Into<anyhow::Error>>
+            + Send
+            + 'static,
+    {
         let defaults = TonClientBuilder::<()>::default();
-        let ewma = PeakEwma::new(
-            service,
-            defaults.ewma_default_rtt,
-            defaults.ewma_decay.as_nanos() as f64,
-            CompleteOnResponse::default(),
-        );
-        let limited = ConcurrencyLimit::new(SharedService::new(ewma), limit);
-        ConcurrencyMetric::new(limited, id)
+        let client =
+            ConnectionManager::new(factory, (), defaults.ewma_default_rtt, defaults.ewma_decay);
+        let client = ErrorService::new(Timeout::new(client, Duration::from_secs(5)));
+        ConcurrencyMetric::new(ConcurrencyLimit::new(client, limit), id)
     }
 }
