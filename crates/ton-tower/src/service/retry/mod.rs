@@ -1,7 +1,6 @@
 mod request;
 
 use super::connection::ConnectError;
-use super::timeout::RouteTimeout;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use std::sync::{Arc, Mutex};
@@ -63,8 +62,6 @@ where
 
                 None
             }
-            // Waiting for a route already used the full admission deadline.
-            Err(error) if error.is::<RouteTimeout>() => None,
             Err(error) => {
                 // A failed attempt can be routed to another node. Replaying a
                 // cached failure during backoff would hide it behind a timeout.
@@ -149,10 +146,6 @@ mod tests {
         let mut request = Sync::default();
         let mut failure = Err::<(), tower::BoxError>("offline".into());
 
-        let timed_out = other.retry(
-            &mut request,
-            &mut Err::<(), tower::BoxError>(RouteTimeout.into()),
-        );
         let reserved = policy.retry(&mut request, &mut failure);
         let exhausted = other.retry(&mut request, &mut failure);
         policy.retry(&mut request, &mut Ok(()));
@@ -162,7 +155,6 @@ mod tests {
         tokio::time::advance(ttl * 2).await;
         let restored = other.retry(&mut request, &mut failure);
 
-        assert!(timed_out.is_none());
         assert!(reserved.is_some());
         assert!(exhausted.is_none());
         assert!(insufficient.is_none());

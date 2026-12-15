@@ -56,7 +56,6 @@ pub struct TonClientBuilder<F> {
     config_source: ConfigSource,
     timeout: Duration,
     connect_timeout: Duration,
-    route_timeout: Duration,
     request_timeout: Duration,
     ewma_default_rtt: Duration,
     ewma_decay: Duration,
@@ -104,7 +103,6 @@ impl<F> TonClientBuilder<F> {
             config_source,
             timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(5),
-            route_timeout: crate::pool::DEFAULT_ROUTE_TIMEOUT,
             request_timeout: Duration::from_secs(3),
             ewma_default_rtt: Duration::from_millis(70),
             ewma_decay: Duration::from_secs(10),
@@ -163,20 +161,14 @@ impl<F> TonClientBuilder<F> {
         self
     }
 
-    /// Time to find a route and acquire capacity per attempt (default 1500ms).
-    /// The first node has a separate 10s readiness deadline.
-    pub fn set_route_timeout(mut self, timeout: Duration) -> Self {
-        self.route_timeout = timeout;
-        self
-    }
-
     /// One node call after dispatch, including discovery probes (default 3s).
     pub fn set_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
     }
 
-    /// Overall call including retries and backoff, after initial readiness (default 10s).
+    /// Overall call after initial readiness, including routing, queueing, retries
+    /// and backoff (default 10s). The first node has a separate 10s readiness limit.
     pub fn set_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -260,7 +252,7 @@ impl<F> TonClientBuilder<F> {
                     self.retry_max_delay,
                 ))
             }))
-            .service(Balance::from_nodes(nodes).with_route_timeout(self.route_timeout));
+            .service(Balance::from_nodes(nodes));
 
         Ok(svc)
     }
@@ -331,7 +323,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn overall_deadline_allows_two_queued_attempts_and_cuts_short_the_third() {
+    async fn queue_time_and_retries_share_the_default_ten_second_timeout() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -343,9 +335,8 @@ mod tests {
         }));
         let factory = service_fn(move |()| ready(Ok::<_, Infallible>(service.clone())));
         let node = test_node(factory, 1, "stalled".into());
-        let mut first = node.clone();
-        let mut second = node.clone();
-        first.ready().await.unwrap();
+        let mut blocker = node.clone();
+        blocker.ready().await.unwrap();
         let pool = Balance::new(Router::new([node]));
         let defaults = TonClientBuilder::<()>::default();
         let policy = RetryPolicy::new(
@@ -354,19 +345,15 @@ mod tests {
             defaults.retry_max_delay,
         );
         let client = Timeout::new(Retry::new(policy, pool), defaults.timeout);
-        let queue_time = Duration::from_millis(1490);
         let start = tokio::time::Instant::now();
 
         let (result, ()) = tokio::join!(biased; client.oneshot(Sync::default()), async move {
-            tokio::time::sleep(queue_time).await;
-            drop(first);
-            second.ready().await.unwrap();
-            tokio::time::sleep(queue_time).await;
-            drop(second);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(blocker);
         });
 
         assert!(result.unwrap_err().is::<tower::timeout::error::Elapsed>());
-        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
         assert_eq!(start.elapsed(), Duration::from_secs(10));
     }
 
@@ -420,10 +407,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn saturated_pool_drains_the_queue_as_each_node_releases_capacity() {
-        let pool = Balance::new(Router::new(warmed_nodes(1).await))
-            .with_route_timeout(Duration::from_secs(3));
+        let pool = Balance::new(Router::new(warmed_nodes(1).await));
+        let client = Timeout::new(pool, TonClientBuilder::<()>::default().timeout);
         let requests = (0..32)
-            .map(|_| pool.clone().oneshot(Sync::default()))
+            .map(|_| client.clone().oneshot(Sync::default()))
             .collect::<stream::FuturesUnordered<_>>();
         let start = tokio::time::Instant::now();
 
@@ -437,17 +424,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn saturated_pool_expires_queued_requests_and_releases_capacity() {
         let pool = Balance::new(Router::new(warmed_nodes(1).await));
+        let client = Timeout::new(pool, Duration::from_secs(2));
         let requests = (0..32)
-            .map(|_| pool.clone().oneshot(Sync::default()))
+            .map(|_| client.clone().oneshot(Sync::default()))
             .collect::<stream::FuturesUnordered<_>>();
 
         let results = requests.collect::<Vec<_>>().await;
-        let recovered = pool.oneshot(Sync::default()).await;
+        let recovered = client.oneshot(Sync::default()).await;
 
         assert!(results.iter().any(Result::is_ok));
         assert!(results.iter().any(Result::is_err));
         for error in results.into_iter().filter_map(Result::err) {
-            assert!(error.is::<ton_tower::service::timeout::RouteTimeout>());
+            assert!(error.is::<tower::timeout::error::Elapsed>());
         }
         assert!(recovered.is_ok());
     }

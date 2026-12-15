@@ -209,6 +209,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn syncing_block_can_wait_until_the_overall_timeout() {
+        let node = syncing_node().await;
+        let pool = Balance::new(Router::new([node]));
+        let limit = std::time::Duration::from_secs(5);
+        let client = ton_tower::service::timeout::Timeout::new(pool, limit);
+        let start = tokio::time::Instant::now();
+
+        let result = client.oneshot(GetBlockHeader { id: header(2).id }).await;
+
+        assert!(result.unwrap_err().is::<tower::timeout::error::Elapsed>());
+        assert_eq!(start.elapsed(), limit);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn registry_update_before_first_poll_is_observed() {
         let node = syncing_node().await;
         let mut pool = Balance::new(Router::new([node.clone()]));

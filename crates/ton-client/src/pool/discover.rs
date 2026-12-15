@@ -81,8 +81,7 @@ type Initializer<S> = fn(&mut S, &mut Context<'_>) -> Result<Poll<()>, SharedErr
 
 #[derive(Clone)]
 struct Snapshot<S> {
-    // Once a node has been ready, even retries on other clones use the route
-    // deadline to wait for an empty pool to recover.
+    // After startup, all clones wait for pool recovery inside the timed call.
     initialized: bool,
     nodes: Result<Arc<[S]>, SharedError>,
 }

@@ -7,20 +7,19 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::futures::OwnedNotified;
-use tokio::time::{Instant, Sleep, sleep, timeout_at};
+use tokio::time::{Sleep, sleep};
 use ton_tower::IntoRequest;
-use ton_tower::service::timeout::RouteTimeout;
 use tower::discover::Discover;
 use tower::load::Load;
+use tower::timeout::error::Elapsed;
 use tower::{BoxError, Service};
 
 const INITIAL_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// With discovery, readiness waits up to 10s for the first nonempty pool.
-/// Each attempt then has its own deadline to find a route and reserve capacity.
+/// The caller's timeout covers routing and waiting for capacity after readiness.
 pub struct Balance<S> {
     router: Router<S>,
-    route_timeout: Duration,
     waiting: Option<Pin<Box<Sleep>>>,
 }
 
@@ -28,7 +27,6 @@ impl<S: Clone> Clone for Balance<S> {
     fn clone(&self) -> Self {
         Self {
             router: self.router.clone(),
-            route_timeout: self.route_timeout,
             waiting: None,
         }
     }
@@ -43,14 +41,8 @@ impl<S> Balance<S> {
         );
         Self {
             router,
-            route_timeout: super::DEFAULT_ROUTE_TIMEOUT,
             waiting: None,
         }
-    }
-
-    pub fn with_route_timeout(mut self, timeout: Duration) -> Self {
-        self.route_timeout = timeout;
-        self
     }
 
     pub(crate) fn from_nodes(nodes: DiscoveredNodes<S>) -> Self {
@@ -93,7 +85,7 @@ where
                     .get_or_insert_with(|| Box::pin(sleep(INITIAL_READY_TIMEOUT)));
                 std::task::ready!(timer.as_mut().poll(cx));
                 self.waiting = None;
-                Poll::Ready(Err(RouteTimeout.into()))
+                Poll::Ready(Err(Elapsed::new().into()))
             }
             Poll::Ready(result) => {
                 self.waiting = None;
@@ -103,17 +95,16 @@ where
     }
 
     fn call(&mut self, req: R) -> Self::Future {
-        let deadline = Instant::now() + self.route_timeout;
         let route = req.to_route();
         let request = req.into_request();
         let mut router = self.router.clone();
         let initial = router.candidates(route);
 
-        let dispatch = async move {
+        Box::pin(async move {
             let mut selected = initial;
             let mut changes = Vec::<Pin<Box<OwnedNotified>>>::new();
             let mut subscribed = false;
-            loop {
+            let response = loop {
                 let candidates = match selected {
                     Ok(Some(candidates)) => Some(candidates),
                     Ok(None) => {
@@ -131,7 +122,7 @@ where
                     biased;
                     Some(()) = router.nodes.changed() => {}
                     _ = async { select_all(&mut changes).await }, if !changes.is_empty() => {}
-                    ready = pick_ready(candidates) => return Ok(ready?.call(request)),
+                    ready = pick_ready(candidates) => break ready?.call(request),
                     // On the fast path no subscriptions or extra snapshots are needed.
                     _ = std::future::ready(()), if !subscribed => {}
                 }
@@ -144,13 +135,9 @@ where
                 }
                 subscribed = true;
                 selected = router.candidates(route);
-            }
-        };
-
-        Box::pin(async move {
-            let response = timeout_at(deadline, dispatch)
-                .await
-                .map_err(|_| RouteTimeout)??;
+            };
+            drop(changes);
+            drop(router);
             response.await.map_err(Into::into)
         })
     }
@@ -216,6 +203,7 @@ mod tests {
     use tokio_stream::wrappers::ReceiverStream;
     use ton_tower::request::GetMasterchainInfo;
     use ton_tower::service::retry::RetryPolicy;
+    use ton_tower::service::timeout::Timeout;
     use tower::ServiceExt;
     use tower::discover::{Change, ServiceList};
     use tower::retry::{Retry, budget::TpsBudget};
@@ -273,12 +261,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn route_deadline_starts_after_initial_readiness_and_survives_updates() {
+    async fn overall_timeout_starts_after_initial_readiness_and_survives_updates() {
         let (tx, rx) = mpsc::channel(1);
-        let pool = Balance::from_discovery(ReceiverStream::new(rx).map(Ok::<_, BoxError>))
-            .with_route_timeout(Duration::from_secs(3));
+        let pool = Balance::from_discovery(ReceiverStream::new(rx).map(Ok::<_, BoxError>));
         let policy = RetryPolicy::new(TpsBudget::default(), 1, Duration::from_secs(1));
-        let mut client = Retry::new(policy, pool);
+        let mut client = Timeout::new(Retry::new(policy, pool), Duration::from_secs(3));
         let start = tokio::time::Instant::now();
 
         let (result, ()) = tokio::join!(
@@ -297,31 +284,20 @@ mod tests {
             .unwrap();
         let response = (&mut client).oneshot(GetMasterchainInfo::default()).await;
 
-        assert!(result.unwrap_err().is::<RouteTimeout>());
+        assert!(result.unwrap_err().is::<Elapsed>());
         assert_eq!(elapsed, Duration::from_secs(11));
         assert_eq!(response.unwrap(), "recovered");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn busy_pool_uses_the_default_route_deadline() {
-        let pool = Balance::new(Router::new([busy_node()]));
-        let start = tokio::time::Instant::now();
-
-        let result = pool.oneshot(GetMasterchainInfo::default()).await;
-
-        assert!(result.unwrap_err().is::<RouteTimeout>());
-        assert_eq!(start.elapsed(), Duration::from_millis(1500));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn initial_readiness_has_its_own_ten_second_deadline() {
         let discover = stream::pending::<Result<Change<i32, MockNode>, BoxError>>();
-        let pool = Balance::from_discovery(discover).with_route_timeout(Duration::from_secs(2));
+        let pool = Balance::from_discovery(discover);
         let start = tokio::time::Instant::now();
 
         let result = pool.oneshot(GetMasterchainInfo::default()).await;
 
-        assert!(result.unwrap_err().is::<RouteTimeout>());
+        assert!(result.unwrap_err().is::<Elapsed>());
         assert_eq!(start.elapsed(), Duration::from_secs(10));
     }
 
@@ -336,12 +312,13 @@ mod tests {
             .unwrap();
         tx.send(Change::Remove(1)).await.unwrap();
         let _permit = tx.reserve().await.unwrap();
+        let client = Timeout::new(pool, Duration::from_secs(4));
         let start = tokio::time::Instant::now();
 
-        let result = pool.oneshot(GetMasterchainInfo::default()).await;
+        let result = client.oneshot(GetMasterchainInfo::default()).await;
 
-        assert!(result.unwrap_err().is::<RouteTimeout>());
-        assert_eq!(start.elapsed(), Duration::from_millis(1500));
+        assert!(result.unwrap_err().is::<Elapsed>());
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
     }
 
     #[tokio::test]
