@@ -3664,6 +3664,7 @@ dependencies = [
  "futures",
  "itertools 0.15.0",
  "metrics",
+ "mockall",
  "rstest",
  "testcontainers-ton",
  "thiserror 2.0.21",
