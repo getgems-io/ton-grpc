@@ -260,11 +260,7 @@ impl<F> TonClientBuilder<F> {
                     self.retry_max_delay,
                 ))
             }))
-            .service(
-                Balance::from_nodes(nodes)
-                    .with_connection_health()
-                    .with_ready_timeout(self.ready_timeout),
-            );
+            .service(Balance::from_nodes(nodes).with_ready_timeout(self.ready_timeout));
 
         Ok(svc)
     }
@@ -526,7 +522,7 @@ mod tests {
                 )))
             }));
         let node = test_node(factory, 256, "failed".into());
-        let pool = Balance::new(Router::new([node])).with_connection_health();
+        let pool = Balance::new(Router::new([node]));
         let budget = TpsBudget::new(Duration::from_secs(10), 10, 0.1);
         let retry = Retry::new(RetryPolicy::new(budget, 1, Duration::from_secs(1)), pool);
         let client = ErrorService::new(Timeout::new(retry, Duration::from_secs(10)));
@@ -540,7 +536,7 @@ mod tests {
     async fn p2c_finds_a_connected_peer_among_cached_failures() {
         let [_, slow] = warmed_nodes(256).await;
         let nodes = [failed_node().await, failed_node().await, slow];
-        let pool = Balance::new(Router::new(nodes)).with_connection_health();
+        let pool = Balance::new(Router::new(nodes));
 
         let mut responses = Vec::new();
         for _ in 0..32 {
@@ -553,8 +549,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cached_failure_does_not_bypass_the_queue_for_a_busy_peer() {
         let [mut fast, _] = warmed_nodes(1).await;
-        let pool =
-            Balance::new(Router::new([failed_node().await, fast.clone()])).with_connection_health();
+        let pool = Balance::new(Router::new([failed_node().await, fast.clone()]));
         fast.ready().await.unwrap();
         let mut request = std::pin::pin!(pool.oneshot(Sync::default()));
 
@@ -628,9 +623,9 @@ mod tests {
             .service(service_fn(|()| {
                 ready(Err::<Transport, _>(anyhow::anyhow!("offline")))
             }));
-        let mut node = test_node(factory, 256, "failed".into());
-        (&mut node).oneshot(Sync::default()).await.unwrap_err();
-        node.ready().await.unwrap();
+        let node = test_node(factory, 256, "failed".into());
+        node.clone().oneshot(Sync::default()).await.unwrap_err();
+        assert!(node.clone().ready().await.is_err());
         node
     }
 

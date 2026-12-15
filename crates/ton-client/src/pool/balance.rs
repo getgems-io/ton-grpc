@@ -18,25 +18,23 @@ pub(crate) const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// With discovery, readiness waits for the first nonempty pool (default 10s).
 /// The caller's timeout covers routing and waiting for capacity after readiness.
-pub struct Balance<S: Load> {
+pub struct Balance<S> {
     router: Router<S>,
-    is_failed: fn(&S::Metric) -> bool,
     ready_timeout: Duration,
     waiting: Option<Pin<Box<Sleep>>>,
 }
 
-impl<S: Clone + Load> Clone for Balance<S> {
+impl<S: Clone> Clone for Balance<S> {
     fn clone(&self) -> Self {
         Self {
             router: self.router.clone(),
-            is_failed: self.is_failed,
             ready_timeout: self.ready_timeout,
             waiting: None,
         }
     }
 }
 
-impl<S: Load> Balance<S> {
+impl<S> Balance<S> {
     pub fn new(router: Router<S>) -> Self {
         metrics::describe_counter!("ton_router_miss_count", "Count of misses in router");
         metrics::describe_counter!(
@@ -45,7 +43,6 @@ impl<S: Load> Balance<S> {
         );
         Self {
             router,
-            is_failed: |_| false,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             waiting: None,
         }
@@ -61,17 +58,9 @@ impl<S: Load> Balance<S> {
         self.ready_timeout = timeout;
         self
     }
-
-    pub(crate) fn with_connection_health<M>(mut self) -> Self
-    where
-        S: Load<Metric = (bool, M)>,
-    {
-        self.is_failed = |(failed, _)| *failed;
-        self
-    }
 }
 
-impl<S: Clone + Load + Send + Sync + 'static> Balance<S> {
+impl<S: Clone + Send + Sync + 'static> Balance<S> {
     /// Follows a stream of nodes that already have routing data.
     pub fn from_discovery<D>(discover: D) -> Self
     where
@@ -118,7 +107,6 @@ where
         let request = req.into_request();
         let mut router = self.router.clone();
         let initial = router.candidates(route);
-        let is_failed = self.is_failed;
 
         Box::pin(async move {
             let mut selected = initial;
@@ -142,7 +130,7 @@ where
                     biased;
                     Some(()) = router.nodes.changed() => {}
                     _ = async { select_all(&mut changes).await }, if !changes.is_empty() => {}
-                    ready = pick_ready(candidates, is_failed) => break ready?.call(request),
+                    ready = pick_ready(candidates) => break ready?.call(request),
                     // On the fast path no subscriptions or extra snapshots are needed.
                     _ = std::future::ready(()), if !subscribed => {}
                 }
@@ -163,21 +151,18 @@ where
     }
 }
 
-async fn pick_ready<S, R>(
-    candidates: Option<Candidates<S>>,
-    is_failed: fn(&S::Metric) -> bool,
-) -> Result<S, BoxError>
+async fn pick_ready<S, R>(candidates: Option<Candidates<S>>) -> Result<S, BoxError>
 where
-    S: Service<R> + Load + Clone,
+    S: Service<R, Error: Into<BoxError>> + Load + Clone,
 {
     let Some(mut candidates) = candidates else {
         // Wait for a registry or discovery change while a known block syncs.
         return pending().await;
     };
     let mut waiting = Vec::new();
+    let mut last_error = None;
     poll_fn(|cx| {
-        let mut first = None;
-        let mut failed = None;
+        let mut first: Option<S> = None;
         // The first two ready nodes in a random permutation are a uniform
         // P2C sample. Keep pending handles across wakes to retain their permits.
         let mut remaining = waiting.len();
@@ -192,27 +177,24 @@ where
             };
             match node.poll_ready(cx) {
                 Poll::Pending => waiting.push(node),
-                Poll::Ready(Err(_)) => continue,
+                Poll::Ready(Err(error)) => last_error = Some(error.into()),
                 Poll::Ready(Ok(())) => {
-                    let load = node.load();
-                    // A failed connection can only return its cause. Keep one
-                    // for the all-failed case without spending a P2C slot.
-                    if is_failed(&load) {
-                        failed.get_or_insert(node);
-                        continue;
+                    if let Some(other) = first {
+                        return Poll::Ready(Ok(if other.load() <= node.load() {
+                            other
+                        } else {
+                            node
+                        }));
                     }
-                    if let Some((other, cost)) = first {
-                        return Poll::Ready(Ok(if cost <= load { other } else { node }));
-                    }
-                    first = Some((node, load));
+                    first = Some(node);
                 }
             }
         }
         match first {
-            Some((node, _)) => Poll::Ready(Ok(node)),
-            None if waiting.is_empty() => {
-                Poll::Ready(failed.ok_or_else(|| Error::RouteNotAvailable.into()))
-            }
+            Some(node) => Poll::Ready(Ok(node)),
+            None if waiting.is_empty() => Poll::Ready(Err(last_error
+                .take()
+                .unwrap_or_else(|| Error::RouteNotAvailable.into()))),
             None => Poll::Pending,
         }
     })
@@ -505,18 +487,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_candidates_immediately_return_route_not_available() {
+    async fn exhausted_candidates_immediately_return_the_readiness_error() {
         let pool = Balance::new(Router::new([failing_node(), failing_node()]));
 
         let result = futures::poll!(pool.oneshot(GetMasterchainInfo::default()));
 
         let Poll::Ready(Err(error)) = result else {
-            panic!("expected an immediate routing error");
+            panic!("expected an immediate readiness error");
         };
-        assert!(matches!(
-            error.downcast_ref(),
-            Some(Error::RouteNotAvailable)
-        ));
+        assert_eq!(error.to_string(), "node failed");
     }
 
     #[tokio::test]
@@ -571,7 +550,6 @@ mod tests {
             .expect_poll_ready()
             .returning(|_| Poll::Ready(Ok(())));
         service.expect_call().returning(move |_| ready(Ok(name)));
-        service.expect_load().return_const(0_usize);
         service
     }
 
@@ -590,7 +568,6 @@ mod tests {
             .returning(move || fail_and_advance(updates.clone()));
         node.expect_last_seqno().return_const(Some(20));
         node.expect_poll_ready().returning(|_| Poll::Ready(Ok(())));
-        node.expect_load().return_const(0_usize);
         node.expect_call().returning(move |_| {
             advance.send(21).unwrap();
             ready(Err("request failed".into()))

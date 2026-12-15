@@ -4,7 +4,6 @@ use crate::route::registry::Registry;
 use crate::route::shard_id_of;
 use anyhow::Result;
 use futures::never::Never;
-use std::borrow::BorrowMut;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch::{Receiver, Ref, Sender, error};
@@ -124,26 +123,22 @@ where
     }
 
     async fn next(&mut self) -> Result<Option<MasterchainInfo>> {
-        let mut info: MasterchainInfo = self
-            .client
-            .borrow_mut()
-            .oneshot(GetMasterchainInfo::default())
-            .await?;
+        let mut client = self.client.clone();
+        let mut info: MasterchainInfo =
+            (&mut client).oneshot(GetMasterchainInfo::default()).await?;
         metrics::counter!("ton_liteserver_last_seqno", "liteserver_id" => self.id.clone())
             .absolute(info.last.seqno as u64);
         if self.current.as_ref().is_some_and(|c| c == &info) {
             return Ok(None);
         }
 
-        let last_block = self.client.borrow_mut().oneshot(Sync::default()).await?;
+        let last_block = (&mut client).oneshot(Sync::default()).await?;
         metrics::counter!("ton_liteserver_synced_seqno", "liteserver_id" => self.id.clone())
             .absolute(last_block.seqno as u64);
         self.registry.upsert_right_end(&last_block);
 
         while let Some(seqno) = self.registry.right_next(shard_id_of(&last_block)) {
-            let block_id = self
-                .client
-                .borrow_mut()
+            let block_id = (&mut client)
                 .oneshot(LookUpBlockBySeqno {
                     chain: last_block.workchain,
                     shard: last_block.shard,
@@ -151,7 +146,7 @@ where
                 })
                 .await?;
 
-            let header = wait_for_block_header(self.client.borrow_mut(), block_id).await?;
+            let header = wait_for_block_header(&mut client, block_id).await?;
 
             self.block_shards_actor_handle.send(last_block.clone())?;
             self.registry.upsert_right(&header);

@@ -6,7 +6,6 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::Shared;
 use futures::never::Never;
-use std::borrow::BorrowMut;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -34,6 +33,7 @@ impl FirstBlockDiscoverActorHandle {
             + RequestHandler<GetShards>
             + RequestHandler<LookUpBlockBySeqno>
             + RequestHandler<GetBlockHeader>
+            + Clone
             + Send
             + 'static,
     {
@@ -78,6 +78,7 @@ where
         + RequestHandler<GetShards>
         + RequestHandler<LookUpBlockBySeqno>
         + RequestHandler<GetBlockHeader>
+        + Clone
         + Send
         + 'static,
 {
@@ -120,6 +121,7 @@ where
         + RequestHandler<GetShards>
         + RequestHandler<LookUpBlockBySeqno>
         + RequestHandler<GetBlockHeader>
+        + Clone
         + Send
         + 'static,
 {
@@ -127,7 +129,7 @@ where
         if let Some(ref mfb) = self.current {
             let probe = self
                 .client
-                .borrow_mut()
+                .clone()
                 .oneshot(GetShards {
                     block_id: mfb.id.clone(),
                 })

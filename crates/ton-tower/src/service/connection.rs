@@ -21,6 +21,8 @@ pub struct ConnectError {
     pub(crate) retryable: bool,
 }
 
+/// Clones share a reconnect actor. After a readiness error, discard that
+/// handle and use a fresh clone for the next attempt.
 pub struct ConnectionManager<S> {
     rx: watch::Receiver<State<S>>,
     waiter: Option<WatchStream<State<S>>>,
@@ -115,11 +117,19 @@ where
             }
 
             match &mut self.current {
-                // P2C discards readiness errors. Deliver the original failure
-                // through call, even if readiness is polled repeatedly.
-                State::Failed(..) => {
+                State::Failed(source, signal) => {
                     self.waiter = None;
-                    return Poll::Ready(Ok(()));
+                    let retryable = signal.is_some();
+                    if let Some(signal) = signal {
+                        signal.request(source.clone());
+                    }
+                    let error = ConnectError {
+                        source: source.clone(),
+                        retryable,
+                    };
+                    self.current = State::Connecting;
+                    let message = format!("connection failed: {error}");
+                    return Poll::Ready(Err(anyhow::Error::new(error).context(message)));
                 }
                 State::Connected(service, reconnect) if !reconnect.is_requested() => {
                     match service.poll_ready(cx) {
@@ -146,23 +156,13 @@ where
     }
 
     fn call(&mut self, request: R) -> Self::Future {
-        let state = std::mem::replace(&mut self.current, State::Connecting);
+        let State::Connected(mut service, _) =
+            std::mem::replace(&mut self.current, State::Connecting)
+        else {
+            panic!("poll_ready must precede call");
+        };
         let load = self.load.clone();
         Box::pin(async move {
-            let mut service = match state {
-                State::Connected(service, _) => service,
-                State::Failed(source, signal) => {
-                    let retryable = signal.is_some();
-                    if let Some(signal) = signal {
-                        signal.request(source.clone());
-                    }
-                    let message = format!("connection failed: {source}");
-                    return Err(
-                        anyhow::Error::new(ConnectError { source, retryable }).context(message)
-                    );
-                }
-                State::Connecting => panic!("poll_ready must precede call"),
-            };
             let future = service.call(request);
             let response = load.lock().unwrap().call(future);
             response.await.map_err(Into::into)
@@ -171,13 +171,10 @@ where
 }
 
 impl<S> Load for ConnectionManager<S> {
-    type Metric = (bool, tower::load::peak_ewma::Cost);
+    type Metric = tower::load::peak_ewma::Cost;
 
     fn load(&self) -> Self::Metric {
-        // A failure is ready only so a lone candidate can return its cause.
-        // Prefer a connected peer regardless of its latency.
-        let failed = matches!(self.current, State::Failed(..));
-        (failed, self.load.lock().unwrap().load())
+        self.load.lock().unwrap().load()
     }
 }
 
@@ -213,21 +210,19 @@ mod tests {
     use tower::{ServiceExt, limit::ConcurrencyLimit, service_fn};
 
     #[tokio::test]
-    async fn repeated_readiness_delivers_the_failure_before_retrying() {
+    async fn readiness_reports_the_failure_and_a_fresh_handle_recovers() {
         let (disconnected, first_attempt) = oneshot::channel();
         let (connected, retry) = oneshot::channel();
         drop(disconnected);
         let mut attempts = [first_attempt, retry].into_iter();
-        let mut client = manager(service_fn(move |()| attempts.next().unwrap()));
-        client.ready().await.unwrap();
+        let client = manager(service_fn(move |()| attempts.next().unwrap()));
 
-        let failed = client.ready().await.unwrap().call(1).now_or_never();
+        let error = client.clone().ready().await.err().unwrap();
         connected
             .send(service_fn(|n| ready(Ok::<_, Infallible>(n))))
             .unwrap();
         let recovered = client.oneshot(2).await;
 
-        let error = failed.unwrap().unwrap_err();
         assert!(error.root_cause().is::<oneshot::error::RecvError>());
         assert_eq!(recovered.unwrap(), 2);
     }
