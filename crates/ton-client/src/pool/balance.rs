@@ -153,13 +153,14 @@ where
 
 async fn pick_ready<S, R>(candidates: Option<Candidates<S>>) -> Result<S, BoxError>
 where
-    S: Service<R> + Load + Clone,
+    S: Service<R, Error: Into<BoxError>> + Load + Clone,
 {
     let Some(mut candidates) = candidates else {
         // Wait for a registry or discovery change while a known block syncs.
         return pending().await;
     };
     let mut waiting = Vec::new();
+    let mut last_error = None;
     poll_fn(|cx| {
         let mut first: Option<S> = None;
         // The first two ready nodes in a random permutation are a uniform
@@ -176,7 +177,7 @@ where
             };
             match node.poll_ready(cx) {
                 Poll::Pending => waiting.push(node),
-                Poll::Ready(Err(_)) => continue,
+                Poll::Ready(Err(error)) => last_error = Some(error.into()),
                 Poll::Ready(Ok(())) => {
                     if let Some(other) = first {
                         return Poll::Ready(Ok(if other.load() <= node.load() {
@@ -191,7 +192,9 @@ where
         }
         match first {
             Some(node) => Poll::Ready(Ok(node)),
-            None if waiting.is_empty() => Poll::Ready(Err(Error::RouteNotAvailable.into())),
+            None if waiting.is_empty() => Poll::Ready(Err(last_error
+                .take()
+                .unwrap_or_else(|| Error::RouteNotAvailable.into()))),
             None => Poll::Pending,
         }
     })
@@ -484,18 +487,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_candidates_immediately_return_route_not_available() {
+    async fn exhausted_candidates_immediately_return_the_readiness_error() {
         let pool = Balance::new(Router::new([failing_node(), failing_node()]));
 
         let result = futures::poll!(pool.oneshot(GetMasterchainInfo::default()));
 
         let Poll::Ready(Err(error)) = result else {
-            panic!("expected an immediate routing error");
+            panic!("expected an immediate readiness error");
         };
-        assert!(matches!(
-            error.downcast_ref(),
-            Some(Error::RouteNotAvailable)
-        ));
+        assert_eq!(error.to_string(), "node failed");
     }
 
     #[tokio::test]

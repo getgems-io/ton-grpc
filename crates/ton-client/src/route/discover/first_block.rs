@@ -6,7 +6,6 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::Shared;
 use futures::never::Never;
-use std::borrow::BorrowMut;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -34,6 +33,7 @@ impl FirstBlockDiscoverActorHandle {
             + RequestHandler<GetShards>
             + RequestHandler<LookUpBlockBySeqno>
             + RequestHandler<GetBlockHeader>
+            + Clone
             + Send
             + 'static,
     {
@@ -78,6 +78,7 @@ where
         + RequestHandler<GetShards>
         + RequestHandler<LookUpBlockBySeqno>
         + RequestHandler<GetBlockHeader>
+        + Clone
         + Send
         + 'static,
 {
@@ -91,6 +92,7 @@ where
 
         let mut timer = interval(Duration::from_secs(30));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut retry_delay = Duration::from_millis(250);
 
         loop {
             timer.tick().await;
@@ -104,6 +106,10 @@ where
                 if let Some(tx) = self.initialized.take() {
                     let _ = tx.send(());
                 }
+            } else if self.current.is_none() {
+                // The normal refresh period exceeds the startup deadline.
+                timer.reset_after(retry_delay);
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(4));
             }
         }
     }
@@ -115,6 +121,7 @@ where
         + RequestHandler<GetShards>
         + RequestHandler<LookUpBlockBySeqno>
         + RequestHandler<GetBlockHeader>
+        + Clone
         + Send
         + 'static,
 {
@@ -122,7 +129,7 @@ where
         if let Some(ref mfb) = self.current {
             let probe = self
                 .client
-                .borrow_mut()
+                .clone()
                 .oneshot(GetShards {
                     block_id: mfb.id.clone(),
                 })

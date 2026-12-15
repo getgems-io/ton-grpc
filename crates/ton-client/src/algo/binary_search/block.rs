@@ -22,14 +22,16 @@ where
         + RequestHandler<GetShards>
         + RequestHandler<LookUpBlockBySeqno>
         + RequestHandler<GetBlockHeader>
+        + Clone
         + Send
         + 'static,
 {
     type Item = Vec<BlockHeader>;
 
     async fn probe(&mut self, point: BlockId) -> anyhow::Result<Self::Item> {
-        let block_id = self
-            .client
+        // A failed readiness check invalidates the handle for this probe.
+        let mut client = self.client.clone();
+        let block_id = (&mut client)
             .oneshot(LookUpBlockBySeqno {
                 chain: point.workchain,
                 shard: point.shard,
@@ -37,8 +39,7 @@ where
             })
             .await?;
 
-        let shards = self
-            .client
+        let shards = (&mut client)
             .oneshot(GetShards {
                 block_id: block_id.clone(),
             })
@@ -46,7 +47,7 @@ where
 
         let requests = once(block_id).chain(shards).map(|id| GetBlockHeader { id });
 
-        self.client
+        client
             .call_all(futures::stream::iter(requests))
             .try_collect()
             .await
@@ -54,6 +55,7 @@ where
 
     async fn upper_bound(&mut self) -> anyhow::Result<BlockId> {
         self.client
+            .clone()
             .oneshot(GetMasterchainInfo::default())
             .map_ok(|r| r.last.into())
             .await
