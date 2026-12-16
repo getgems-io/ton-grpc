@@ -78,7 +78,7 @@ struct AppArgs {
 
     #[clap(flatten)]
     ton_config_args: TonConfigArgs,
-    /// Time to initialize the first node (5m for testnet tonlibjson, 10s otherwise).
+    /// Time to initialize the first node (5m for tonlibjson, 10s for adnl-tcp).
     #[clap(long, value_parser = parse_duration)]
     ton_ready_timeout: Option<Duration>,
     /// Total after readiness, including routing, queueing, retries and backoff.
@@ -105,6 +105,15 @@ struct AppArgs {
     ewma_default_rtt: Duration,
     #[clap(long, value_parser = parse_duration, default_value = "10s")]
     ewma_decay: Duration,
+}
+
+impl AppArgs {
+    pub(crate) fn ready_timeout(&self) -> Duration {
+        self.ton_ready_timeout.unwrap_or(match self.client {
+            ClientImpl::Tonlibjson => Duration::from_secs(300),
+            ClientImpl::AdnlTcp => Duration::from_secs(10),
+        })
+    }
 }
 
 #[tokio::main]
@@ -139,6 +148,7 @@ where
         + 'static,
     anyhow::Error: From<F::Error>,
 {
+    let ready_timeout = args.ready_timeout();
     let config_source = ConfigSource::from(args.ton_config_args);
     match &config_source {
         ConfigSource::File { path } => tracing::info!("TON Config path: {}", path.display()),
@@ -147,13 +157,6 @@ where
     }
     tracing::info!("Client implementation: {:?}", &args.client);
 
-    let ready_timeout = args.ton_ready_timeout.unwrap_or_else(|| {
-        if cfg!(feature = "testnet") && args.client == ClientImpl::Tonlibjson {
-            Duration::from_secs(300)
-        } else {
-            Duration::from_secs(10)
-        }
-    });
     let mut client = TonClientBuilder::<F>::with_factory_and_source(factory, config_source)
         .set_ready_timeout(ready_timeout)
         .set_timeout(args.ton_timeout)
@@ -221,4 +224,37 @@ where
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tonlibjson_allows_five_minutes_for_initial_sync() {
+        let args = AppArgs::try_parse_from(["ton-grpc"]).unwrap();
+
+        let timeout = args.ready_timeout();
+
+        assert_eq!(timeout, Duration::from_secs(300));
+        assert_eq!(args.ton_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn adnl_tcp_keeps_the_short_readiness_timeout() {
+        let args = AppArgs::try_parse_from(["ton-grpc", "--client", "adnl-tcp"]).unwrap();
+
+        let timeout = args.ready_timeout();
+
+        assert_eq!(timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn explicit_readiness_timeout_overrides_the_client_default() {
+        let args = AppArgs::try_parse_from(["ton-grpc", "--ton-ready-timeout", "45s"]).unwrap();
+
+        let timeout = args.ready_timeout();
+
+        assert_eq!(timeout, Duration::from_secs(45));
+    }
 }

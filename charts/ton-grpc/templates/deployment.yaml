@@ -52,6 +52,10 @@ spec:
             - --ton-config-url
             - {{ .Values.tonConfigUrl }}
             {{- end }}
+            {{- with .Values.tonReadyTimeout }}
+            - --ton-ready-timeout
+            - {{ . | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 50052

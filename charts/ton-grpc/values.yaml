@@ -17,6 +17,8 @@ testnet:
     tag: "master"
 
 tonConfigUrl: ~
+# Override the initial TON sync timeout (e.g. "5m") for ton-grpc 0.19.0 and later.
+tonReadyTimeout: ~
 
 imagePullSecrets: []
 nameOverride: ""
