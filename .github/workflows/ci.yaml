@@ -71,7 +71,7 @@ jobs:
                         moon-${{ runner.os }}-${{ github.run_id }}
                         moon-${{ runner.os }}
             -   run: moon ci
-            -   uses: moonrepo/run-report-action@v1
+            -   uses: moonrepo/run-report-action@v2
                 if: success() || failure()
                 with:
                     access-token: ${{ secrets.GITHUB_TOKEN }}
